@@ -31,6 +31,9 @@ pub fn config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
         return PathBuf::from(dir).join(app_dir_name());
     }
+    #[cfg(test)]
+    return test_fallback_root().join("config").join(app_dir_name());
+    #[cfg(not(test))]
     platform_config_dir()
 }
 
@@ -38,10 +41,29 @@ pub fn state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
         return PathBuf::from(dir).join(app_dir_name());
     }
+    #[cfg(test)]
+    return test_fallback_root().join("state").join(app_dir_name());
+    #[cfg(not(test))]
     platform_state_dir()
 }
 
+/// Unit tests must never resolve to the user's real config/state directories.
+///
+/// Tests isolate themselves by pointing `XDG_CONFIG_HOME`/`XDG_STATE_HOME` at a
+/// temp dir, but many test modules mutate those variables under *different*
+/// locks. A test that writes a file while another test has just removed the
+/// override would otherwise fall back to `%APPDATA%\herdr` /
+/// `%LOCALAPPDATA%\herdr` (or `~/.config/herdr`), and in `--release` test
+/// builds `app_dir_name()` is the production `herdr`. That is how detection
+/// manifest fixtures (`agent-detection/codex.toml`) leaked into a live install
+/// and pinned every Codex pane to idle.
+#[cfg(test)]
+fn test_fallback_root() -> PathBuf {
+    std::env::temp_dir().join(format!("herdr-test-fallback-{}", std::process::id()))
+}
+
 #[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 fn platform_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("APPDATA") {
         return PathBuf::from(dir).join(app_dir_name());
@@ -59,6 +81,7 @@ fn platform_config_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
 fn platform_config_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join(format!(".config/{}", app_dir_name()))
@@ -68,6 +91,7 @@ fn platform_config_dir() -> PathBuf {
 }
 
 #[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 fn platform_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(dir).join(app_dir_name());
@@ -85,6 +109,7 @@ fn platform_state_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
 fn platform_state_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join(format!(".local/state/{}", app_dir_name()))
@@ -750,6 +775,38 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: with the XDG overrides cleared (as concurrently running
+    /// tests in other modules do), test builds must still resolve to a temp
+    /// sandbox and never to the user's live herdr config/state directories.
+    #[test]
+    fn test_builds_never_fall_back_to_live_user_dirs() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let old_config = std::env::var_os("XDG_CONFIG_HOME");
+        let old_state = std::env::var_os("XDG_STATE_HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::remove_var("XDG_STATE_HOME");
+        let fallback = test_fallback_root();
+        let config = config_dir();
+        let state = state_dir();
+        match old_config {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match old_state {
+            Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        // Another module's test may set its own XDG dir concurrently; either
+        // way the result must not be the live platform directory.
+        for (resolved, live) in [
+            (&config, platform_config_dir()),
+            (&state, platform_state_dir()),
+        ] {
+            assert_ne!(resolved, &live, "test build resolved to live dir");
+        }
+        assert!(fallback.starts_with(std::env::temp_dir()));
+    }
 
     #[test]
     fn upsert_top_level_bool_replaces_existing_value() {

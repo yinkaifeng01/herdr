@@ -458,3 +458,184 @@ fn workspace_color_applies_to_header_and_rows() {
         assert_eq!(buffer[(x, y)].fg, expected, "{needle} at ({x},{y})");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Status dots: the panel must follow agent status changes delivered by later
+// snapshots, for rows and for the per-tab group header, in both the
+// single-endpoint and the multi-machine (agent-view projection) paths.
+// ---------------------------------------------------------------------------
+
+/// (icon, fg) of the status indicator on the agent-panel line containing
+/// `needle`. The status icon is always the first indicator glyph on a line
+/// (headers: "▼ ● label", rows: " ● name · Kind").
+fn status_dot(state: &mut ClientShellState, needle: &str) -> (String, ratatui::style::Color) {
+    let frame = state.compose(COLS, ROWS).expect("composed frame");
+    let buffer = frame.to_ratatui_buffer().expect("frame buffer");
+    let body = state.hits.agent_body;
+    let mut lines = Vec::new();
+    for y in body.y..body.bottom() {
+        let mut text = String::new();
+        let mut dot = None;
+        let mut x = body.x;
+        while x < body.right() {
+            let cell = &buffer[(x, y)];
+            let symbol = cell.symbol();
+            if dot.is_none() && ["●", "○", "◐", "×", "✓"].contains(&symbol) {
+                dot = Some((symbol.to_string(), cell.fg));
+            }
+            text.push_str(symbol);
+            x += (unicode_width::UnicodeWidthStr::width(symbol) as u16).max(1);
+        }
+        if text.contains(needle) {
+            return dot.unwrap_or_else(|| panic!("no status dot on {text:?}"));
+        }
+        lines.push(text.trim_end().to_string());
+    }
+    panic!("{needle:?} not in agent panel:\n{}", lines.join("\n"));
+}
+
+fn set_status(
+    mut snap: ClientShellSnapshot,
+    revision: u64,
+    updates: &[(&str, AgentStatus, u64)],
+) -> ClientShellSnapshot {
+    snap.revision = revision;
+    for (pane_id, status, seq) in updates {
+        let agent = snap
+            .agents
+            .iter_mut()
+            .find(|agent| agent.pane_id == *pane_id)
+            .unwrap_or_else(|| panic!("{pane_id} missing"));
+        agent.agent_status = *status;
+        agent.state_change_seq = *seq;
+    }
+    snap
+}
+
+fn all_idle(snap: ClientShellSnapshot) -> ClientShellSnapshot {
+    let panes = snap
+        .agents
+        .iter()
+        .map(|agent| agent.pane_id.clone())
+        .collect::<Vec<_>>();
+    let updates = panes
+        .iter()
+        .map(|pane| (pane.as_str(), AgentStatus::Idle, 1))
+        .collect::<Vec<_>>();
+    set_status(snap, 1, &updates)
+}
+
+/// Deliver a snapshot the way a server does: the snapshot, then a pane
+/// surface carrying the matching projection revision (compose skips frames
+/// whose surface lags the snapshot).
+fn deliver(state: &mut ClientShellState, endpoint: &ClientEndpointId, snap: ClientShellSnapshot) {
+    let (boot, revision) = (snap.boot_id.clone(), snap.revision);
+    state.set_endpoint_snapshot(endpoint, Box::new(snap));
+    if state.endpoint_is_active(endpoint) {
+        let mut surface = surface();
+        surface.boot_id = boot;
+        surface.projection_revision = revision;
+        state.set_pane_surface(surface);
+    }
+}
+
+fn single_endpoint_state(snap: ClientShellSnapshot) -> ClientShellState {
+    let config: Config = toml::from_str(KAIFENG_LIKE_CONFIG).unwrap();
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.sidebar_width = 40;
+    deliver(&mut state, &ClientEndpointId::Local, snap);
+    state
+}
+
+fn idle_dot(state: &ClientShellState) -> (String, ratatui::style::Color) {
+    ("○".into(), state.config.palette.green)
+}
+
+fn working_dot(state: &ClientShellState) -> (String, ratatui::style::Color) {
+    ("●".into(), state.config.palette.yellow)
+}
+
+fn blocked_dot(state: &ClientShellState) -> (String, ratatui::style::Color) {
+    ("●".into(), state.config.palette.red)
+}
+
+#[test]
+fn single_endpoint_dot_turns_working_after_idle_snapshot() {
+    let idle = all_idle(local_snapshot());
+    let mut state = single_endpoint_state(idle.clone());
+
+    assert_eq!(status_dot(&mut state, "api · Codex"), idle_dot(&state));
+    assert_eq!(status_dot(&mut state, "后端 API 重构"), idle_dot(&state));
+    assert_eq!(status_dot(&mut state, "画布 · Claude"), idle_dot(&state));
+
+    deliver(&mut state, &ClientEndpointId::Local, set_status(
+        idle,
+        2,
+        &[("sfp:p2", AgentStatus::Working, 6)],
+    ));
+    assert_eq!(status_dot(&mut state, "api · Codex"), working_dot(&state));
+    assert_eq!(status_dot(&mut state, "后端 API 重构"), working_dot(&state));
+    // Untouched agents/groups keep their idle dot.
+    assert_eq!(status_dot(&mut state, "画布 · Claude"), idle_dot(&state));
+    assert_eq!(status_dot(&mut state, "设计组"), idle_dot(&state));
+}
+
+#[test]
+fn group_header_shows_highest_priority_status_of_its_tab() {
+    let idle = all_idle(local_snapshot());
+    let mut state = single_endpoint_state(idle.clone());
+
+    // One working agent in 设计组 lights the header even though 样式 is idle.
+    let one_working = set_status(idle, 2, &[("sfp:p1", AgentStatus::Working, 6)]);
+    deliver(&mut state, &ClientEndpointId::Local, one_working.clone());
+    assert_eq!(status_dot(&mut state, "设计组"), working_dot(&state));
+    assert_eq!(status_dot(&mut state, "样式 · Claude"), idle_dot(&state));
+
+    // Blocked outranks working.
+    deliver(&mut state, &ClientEndpointId::Local, set_status(
+        one_working,
+        3,
+        &[("sfp:p3", AgentStatus::Blocked, 7)],
+    ));
+    assert_eq!(status_dot(&mut state, "设计组"), blocked_dot(&state));
+    assert_eq!(status_dot(&mut state, "画布 · Claude"), working_dot(&state));
+    // Other tab is unaffected.
+    assert_eq!(status_dot(&mut state, "后端 API 重构"), idle_dot(&state));
+}
+
+#[test]
+fn multi_machine_projection_dot_turns_working_after_idle_snapshot() {
+    let Fixture { mut state, id_68 } = fixture(KAIFENG_LIKE_CONFIG);
+    let idle = all_idle(remote_68_snapshot());
+    deliver(&mut state, &id_68, idle.clone());
+    state.set_test_endpoint_agent_view(&id_68, None);
+    focus_endpoint(&mut state, &id_68, "boot-68");
+
+    assert_eq!(status_dot(&mut state, "开发一号 · Codex"), idle_dot(&state));
+    assert_eq!(status_dot(&mut state, "主线开发"), idle_dot(&state));
+
+    // A later snapshot (new revision) arrives without a fresh projection
+    // message, exactly like a server with no explicit agent view.
+    deliver(&mut state, &id_68, set_status(idle, 2, &[("ic:p1", AgentStatus::Working, 6)]));
+    assert_eq!(status_dot(&mut state, "开发一号 · Codex"), working_dot(&state));
+    assert_eq!(status_dot(&mut state, "主线开发"), working_dot(&state));
+    assert_eq!(status_dot(&mut state, "reviewer · Codex"), idle_dot(&state));
+    assert_eq!(status_dot(&mut state, "设计组"), idle_dot(&state));
+}
+
+#[test]
+fn multi_machine_local_space_dot_follows_local_snapshot_updates() {
+    let Fixture { mut state, .. } = fixture(KAIFENG_LIKE_CONFIG);
+    focus_endpoint(&mut state, &ClientEndpointId::Local, "boot-local");
+    let idle = all_idle(local_snapshot());
+    deliver(&mut state, &ClientEndpointId::Local, idle.clone());
+    assert_eq!(status_dot(&mut state, "api · Codex"), idle_dot(&state));
+
+    deliver(&mut state, &ClientEndpointId::Local, set_status(
+        idle,
+        2,
+        &[("sfp:p2", AgentStatus::Working, 6)],
+    ));
+    assert_eq!(status_dot(&mut state, "api · Codex"), working_dot(&state));
+    assert_eq!(status_dot(&mut state, "后端 API 重构"), working_dot(&state));
+}
