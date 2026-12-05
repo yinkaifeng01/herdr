@@ -84,6 +84,7 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
     // Create remote endpoint (68电脑) with agents in "infinite-canvas2" workspace
     let mut remote_snapshot = snapshot();
     remote_snapshot.focused_workspace_id = Some("ws_remote".into());
+    remote_snapshot.agent_view_label = None; // Ensure no agent view to enable tab grouping
     remote_snapshot.workspaces = vec![
         ClientShellWorkspace {
             workspace_id: "ws_remote".into(),
@@ -266,17 +267,32 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
         "Agents panel should show agent from focused workspace\nPanel:\n{}", agents_panel_text);
     
     // Should show tab group headers with collapse icons
-    assert!(full_output.contains("▼") || full_output.contains("▶"), 
-        "Should show tab group header with collapse icon\nRendered:\n{}", full_output);
-    // Chinese tab label "设计组" appears (may have spacing issues due to CJK width calculations)
-    assert!(full_output.contains("设"), 
-        "Should show Chinese tab label characters\nRendered:\n{}", full_output);
+    assert!(agents_panel_text.contains("▼") || agents_panel_text.contains("▶"), 
+        "Should show tab group header with collapse icon\nPanel:\n{}", agents_panel_text);
     
-    // Should show agent kind labels " · Codex" and " · Claude"
-    assert!(full_output.contains("· Codex") || full_output.contains("·Codex"), 
-        "Should show agent kind Codex\nRendered:\n{}", full_output);
-    assert!(full_output.contains("· Claude") || full_output.contains("·Claude"), 
-        "Should show agent kind Claude\nRendered:\n{}", full_output);
+    // Should show full Chinese tab label "设计组" in header (TestBackend may add spacing due to CJK width)
+    assert!(agents_panel_text.contains("设") && agents_panel_text.contains("计") && agents_panel_text.contains("组"), 
+        "Should show complete Chinese tab label '设计组' in header\nPanel:\n{}", agents_panel_text);
+    
+    // Should show agent kind labels "Codex" and "Claude"
+    assert!(agents_panel_text.contains("Codex"), 
+        "Should show agent kind Codex\nPanel:\n{}", agents_panel_text);
+    assert!(agents_panel_text.contains("Claude"), 
+        "Should show agent kind Claude\nPanel:\n{}", agents_panel_text);
+    
+    // Should show simplified rows: just agent name + kind, no redundant prefixes
+    assert!(agents_panel_text.contains("dev1"), 
+        "Should show agent name dev1\nPanel:\n{}", agents_panel_text);
+    assert!(agents_panel_text.contains("design-g1"), 
+        "Should show agent name design-g1\nPanel:\n{}", agents_panel_text);
+    
+    // Should NOT show redundant machine/workspace in agent rows (they're in the header now)
+    for line in &agents_panel {
+        if line.trim_start().starts_with("●") || line.trim_start().starts_with("○") {
+            assert!(!line.contains("infinite-canvas2"), 
+                "Agent row should not contain workspace name (it's in header)\nRow: {}", line);
+        }
+    }
     
     // Print rendered output for manual inspection
     eprintln!("\n=== RENDERED AGENT PANEL ===");

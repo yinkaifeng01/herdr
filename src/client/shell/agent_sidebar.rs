@@ -231,18 +231,34 @@ pub(super) fn render_tab_group_header(
 
     let status_icon = status_icon(header.status, config.status_indicators);
     let collapse_icon = if header.collapsed { "▶" } else { "▼" };
+    let tab_name = if !header.tab.is_empty() {
+        &header.tab
+    } else {
+        &header.workspace
+    };
     
-    let header_text = format!(
-        "{} {} {} ({})",
-        collapse_icon,
-        status_icon,
-        if !header.tab.is_empty() {
-            &header.tab
-        } else {
-            &header.workspace
-        },
-        header.agent_count
-    );
+    // Build parts with display-width-aware sizing
+    let prefix = format!("{} {} ", collapse_icon, status_icon);
+    let suffix = format!(" ({})", header.agent_count);
+    let prefix_width = super::render::display_width(&prefix);
+    let suffix_width = super::render::display_width(&suffix);
+    
+    // Calculate available width for tab name using display width
+    let available_for_name = rect.width.saturating_sub(prefix_width as u16 + suffix_width as u16);
+    
+    // Truncate tab name to fit available width, respecting CJK character widths
+    let mut tab_name_display = String::new();
+    let mut width = 0;
+    for ch in tab_name.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if width + ch_width > available_for_name as usize {
+            break;
+        }
+        tab_name_display.push(ch);
+        width += ch_width;
+    }
+    
+    let header_text = format!("{}{}{}", prefix, tab_name_display, suffix);
 
     put_text(
         buffer,
@@ -436,6 +452,9 @@ pub(super) fn agent_panel_rows(
     let mut tab_label = String::new();
     let mut tab_status = crate::api::schema::AgentStatus::Idle;
 
+    // In tab grouping + CurrentSpace mode, omit redundant machine/workspace/tab prefixes from rows
+    let omit_prefix = config.agent_panel_sort == crate::config::AgentPanelSortConfig::CurrentSpace;
+    
     for pane_id in pane_ids {
         let Some(agent_data) = snapshot.agents.iter().find(|a| a.pane_id == pane_id) else {
             continue;
@@ -478,7 +497,7 @@ pub(super) fn agent_panel_rows(
             tab_status = agent_data.agent_status;
         }
 
-        if let Some(row) = agent_row(snapshot, &pane_id, config, machine) {
+        if let Some(row) = agent_row_with_context(snapshot, &pane_id, config, machine, omit_prefix) {
             tab_status = highest_priority_status(tab_status, row.status);
             tab_agents.push(row);
         }
@@ -516,6 +535,16 @@ pub(super) fn agent_row(
     pane_id: &str,
     config: &ClientShellConfig,
     machine: Option<&str>,
+) -> Option<AgentRow> {
+    agent_row_with_context(snapshot, pane_id, config, machine, false)
+}
+
+pub(super) fn agent_row_with_context(
+    snapshot: &ClientShellSnapshot,
+    pane_id: &str,
+    config: &ClientShellConfig,
+    machine: Option<&str>,
+    omit_context_prefix: bool,
 ) -> Option<AgentRow> {
     let agent = snapshot
         .agents
@@ -558,24 +587,42 @@ pub(super) fn agent_row(
         .agent
         .as_deref()
         .and_then(crate::detect::parse_agent_label);
-    let rows = crate::ui::sidebar_agent_rows(
-        &config.agents,
-        crate::ui::AgentTokenContext {
-            machine,
-            workspace: &workspace.label,
-            tab: tab_label,
-            pane: agent
-                .title
-                .as_deref()
-                .or_else(|| pane.and_then(|pane| pane.label.as_deref())),
-            agent_label,
-            terminal_title: agent.terminal_title.as_deref(),
-            terminal_title_stripped: agent.terminal_title_stripped.as_deref(),
-            canonical_agent,
-            tokens: &tokens,
-        },
-        state_text,
-    );
+    
+    // In tab grouping + CurrentSpace mode, construct simplified rows: just "state_icon agent" on one line
+    let rows = if omit_context_prefix {
+        // Single row: state_icon + agent_name, no machine/workspace/tab
+        vec![vec![
+            crate::ui::ResolvedToken {
+                kind: crate::ui::ResolvedTokenKind::StateIcon,
+                style: Default::default(),
+            },
+            crate::ui::ResolvedToken {
+                kind: crate::ui::ResolvedTokenKind::Agent(
+                    agent_label.unwrap_or("unnamed").to_string()
+                ),
+                style: Default::default(),
+            },
+        ]]
+    } else {
+        crate::ui::sidebar_agent_rows(
+            &config.agents,
+            crate::ui::AgentTokenContext {
+                machine,
+                workspace: &workspace.label,
+                tab: tab_label,
+                pane: agent
+                    .title
+                    .as_deref()
+                    .or_else(|| pane.and_then(|pane| pane.label.as_deref())),
+                agent_label,
+                terminal_title: agent.terminal_title.as_deref(),
+                terminal_title_stripped: agent.terminal_title_stripped.as_deref(),
+                canonical_agent,
+                tokens: &tokens,
+            },
+            state_text,
+        )
+    };
     Some(AgentRow {
         pane_id: agent.pane_id.clone(),
         workspace_label: workspace.label.clone(),

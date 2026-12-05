@@ -104,6 +104,9 @@ fn build_tab_grouped_rows(
     config: &ClientShellConfig,
     collapsed_tab_groups: &std::collections::HashSet<String>,
 ) -> Vec<EndpointPanelRow> {
+    // In CurrentSpace mode, omit redundant machine/workspace prefixes from rows
+    let omit_prefix = config.agent_panel_sort == crate::config::AgentPanelSortConfig::CurrentSpace;
+    
     // Build rendered agent rows first
     let mut rendered_rows = endpoints
         .iter()
@@ -113,11 +116,12 @@ fn build_tab_grouped_rows(
                     .agents
                     .iter()
                     .filter_map(|agent| {
-                        super::agent_sidebar::agent_row(
+                        super::agent_sidebar::agent_row_with_context(
                             snapshot,
                             &agent.pane_id,
                             config,
                             Some(&endpoint.label),
+                            omit_prefix,
                         )
                     })
                     .map(|agent| ((endpoint.endpoint_id.clone(), agent.pane_id.clone()), agent))
@@ -323,6 +327,7 @@ pub(super) fn render_expanded(
             collapsed_tab_groups,
         );
     } else {
+
         let rows = agent_rows(endpoints, active_endpoint_id, config);
         super::agent_sidebar::render_agent_list(
             buffer,
@@ -397,6 +402,9 @@ fn agent_rows(
     active_endpoint_id: &ClientEndpointId,
     config: &ClientShellConfig,
 ) -> Vec<EndpointAgentRow> {
+    // In CurrentSpace mode, omit redundant machine/workspace prefixes from rows
+    let omit_prefix = config.agent_panel_sort == crate::config::AgentPanelSortConfig::CurrentSpace;
+    
     let mut rendered_rows = endpoints
         .iter()
         .filter_map(|endpoint| {
@@ -405,11 +413,12 @@ fn agent_rows(
                     .agents
                     .iter()
                     .filter_map(|agent| {
-                        super::agent_sidebar::agent_row(
+                        super::agent_sidebar::agent_row_with_context(
                             snapshot,
                             &agent.pane_id,
                             config,
                             Some(&endpoint.label),
+                            omit_prefix,
                         )
                     })
                     .map(|agent| ((endpoint.endpoint_id.clone(), agent.pane_id.clone()), agent))
