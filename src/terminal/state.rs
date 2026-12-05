@@ -2201,7 +2201,7 @@ impl TerminalState {
     /// Records the background task count observed on the agent's screen.
     /// Returns true when the stored value changed.
     pub fn observe_background_tasks(&mut self, count: Option<u32>) -> bool {
-        let count = count.filter(|count| *count > 0);
+        // `Some(0)` means "running, count unknown" and is kept as-is.
         if self.background_tasks == count {
             return false;
         }
@@ -2347,6 +2347,7 @@ impl TerminalState {
     }
 
     pub fn clear_agent_runtime_identity_after_respawn(&mut self) {
+        self.background_tasks = None;
         self.detected_agent = None;
         self.fallback_state = AgentState::Unknown;
         self.fallback_visible_blocker = false;

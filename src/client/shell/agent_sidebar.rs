@@ -22,6 +22,16 @@ pub(super) struct AgentRow {
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
 }
 
+impl AgentRow {
+    pub(super) fn group_summary(&self) -> GroupItemSummary {
+        GroupItemSummary {
+            status: self.status,
+            background: self.background_tasks.is_some(),
+            stale: false,
+        }
+    }
+}
+
 pub(super) struct TabGroupHeader {
     /// Stable collapse key persisted in client preferences.
     pub(super) tab_group_key: String,
@@ -34,7 +44,17 @@ pub(super) struct TabGroupHeader {
     pub(super) status: crate::api::schema::AgentStatus,
     /// True when any agent in the group reports background tasks.
     pub(super) background: bool,
+    /// True when every agent in the group comes from an offline endpoint;
+    /// the header is dimmed like those rows.
+    pub(super) stale: bool,
     pub(super) collapsed: bool,
+}
+
+/// What a tab group header summarises from each of its agents.
+pub(super) struct GroupItemSummary {
+    pub(super) status: crate::api::schema::AgentStatus,
+    pub(super) background: bool,
+    pub(super) stale: bool,
 }
 
 pub(super) enum TabGrouped<T> {
@@ -110,8 +130,7 @@ pub(super) fn tab_group_info(
 /// relative order inside the group.
 pub(super) fn group_rows_by_tab<T>(
     items: impl IntoIterator<Item = (TabGroupInfo, T)>,
-    status_of: impl Fn(&T) -> crate::api::schema::AgentStatus,
-    background_of: impl Fn(&T) -> Option<u32>,
+    summary_of: impl Fn(&T) -> GroupItemSummary,
     collapsed_tab_groups: &std::collections::HashSet<String>,
 ) -> Vec<TabGrouped<T>> {
     let mut groups: Vec<(TabGroupInfo, Vec<T>)> = Vec::new();
@@ -127,12 +146,14 @@ pub(super) fn group_rows_by_tab<T>(
     }
     let mut rows = Vec::new();
     for (info, items) in groups {
-        let status = items
+        let summaries = items.iter().map(&summary_of).collect::<Vec<_>>();
+        let status = summaries
             .iter()
-            .map(&status_of)
+            .map(|summary| summary.status)
             .reduce(highest_priority_status)
             .unwrap_or(crate::api::schema::AgentStatus::Idle);
-        let background = items.iter().any(|item| background_of(item).is_some());
+        let background = summaries.iter().any(|summary| summary.background);
+        let stale = !summaries.is_empty() && summaries.iter().all(|summary| summary.stale);
         let collapsed = collapsed_tab_groups.contains(&info.collapse_key);
         rows.push(TabGrouped::Header(TabGroupHeader {
             tab_group_key: info.collapse_key,
@@ -142,6 +163,7 @@ pub(super) fn group_rows_by_tab<T>(
             agent_count: items.len(),
             status,
             background,
+            stale,
             collapsed,
         }));
         if !collapsed {
@@ -328,7 +350,7 @@ pub(super) fn render_tab_group_header(
     let label_fg = config
         .workspace_color(header.machine.as_deref(), &header.workspace)
         .unwrap_or(palette.overlay1);
-    let mut spans = vec![
+    let spans = vec![
         ratatui::text::Span::styled(
             format!("{collapse_icon} "),
             Style::default().fg(palette.overlay0),
@@ -346,16 +368,37 @@ pub(super) fn render_tab_group_header(
             Style::default().fg(palette.overlay0),
         ),
     ];
-    if header.background {
-        spans.push(ratatui::text::Span::styled(
-            format!(" {BACKGROUND_TASK_MARKER}"),
-            background_marker_style(palette),
-        ));
-    }
+    // The group marker is reserved before the label so a long (CJK) tab name
+    // is clipped first; a collapsed group keeps its only background hint.
+    let marker = header
+        .background
+        .then(|| format!(" {BACKGROUND_TASK_MARKER}"))
+        .filter(|marker| (display_width(marker) as u16) < rect.width);
+    let marker_width = marker.as_deref().map_or(0, display_width) as u16;
+    let label_width = rect.width - marker_width;
     let line = Line::from(spans);
+    let content_width = (line.width() as u16).min(label_width);
     // Paragraph lays out by display width, so wide (CJK) characters are kept
     // whole and the label is clipped at the cell boundary, never mid-glyph.
-    Paragraph::new(line).render(Rect::new(rect.x, rect.y, rect.width, 1), buffer);
+    Paragraph::new(line).render(Rect::new(rect.x, rect.y, label_width, 1), buffer);
+    if let Some(marker) = marker {
+        put_text(
+            buffer,
+            rect.x + content_width,
+            rect.y,
+            marker_width,
+            &marker,
+            background_marker_style(palette),
+        );
+    }
+    if header.stale {
+        buffer.set_style(
+            Rect::new(rect.x, rect.y, rect.width, 1),
+            Style::default()
+                .fg(palette.overlay0)
+                .add_modifier(Modifier::DIM),
+        );
+    }
 }
 
 pub(super) fn render_agent_panel_header(
@@ -537,12 +580,7 @@ pub(super) fn agent_panel_rows(
             let row = agent_row_with_context(snapshot, &pane_id, config, machine, true)?;
             Some((info, row))
         });
-    group_rows_by_tab(
-        items,
-        |row| row.status,
-        |row| row.background_tasks,
-        collapsed_tab_groups,
-    )
+    group_rows_by_tab(items, AgentRow::group_summary, collapsed_tab_groups)
 }
 
 pub(super) fn highest_priority_status(
@@ -705,7 +743,7 @@ pub(super) fn render_agent_row(
     } else {
         Style::default()
     };
-    
+
     // Apply workspace color if configured
     let workspace_color = config.workspace_color(row.machine.as_deref(), &row.workspace_label);
     let name_fg = workspace_color.or_else(|| {
@@ -716,7 +754,7 @@ pub(super) fn render_agent_row(
         }
     });
     let secondary_fg = workspace_color.unwrap_or(palette.overlay0);
-    
+
     let name_style = Style::default()
         .fg(name_fg.unwrap_or(palette.subtext0))
         .add_modifier(Modifier::BOLD);
@@ -755,10 +793,15 @@ pub(super) fn render_agent_row(
             palette,
             available - marker_width,
         );
-        let used: usize = token_spans
-            .iter()
-            .map(|span| display_width(span.content.as_ref()))
-            .sum();
+        // Measure only rows that carry a marker; plain rows keep the old path.
+        let used: usize = if marker_width > 0 {
+            token_spans
+                .iter()
+                .map(|span| display_width(span.content.as_ref()))
+                .sum()
+        } else {
+            0
+        };
         spans.extend(token_spans);
 
         // Show agent kind on first row after name
@@ -783,7 +826,7 @@ pub(super) fn render_agent_row(
                 }
             }
         }
-        
+
         Paragraph::new(Line::from(spans)).style(row_style).render(
             Rect::new(rect.x, rect.y + index as u16, rect.width, 1),
             buffer,

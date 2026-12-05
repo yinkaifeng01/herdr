@@ -444,3 +444,86 @@ fn narrow_panel_clips_long_cjk_name_before_marker() {
     // No half-rendered wide glyph: every char in the row is whole.
     assert!(!row.contains('\u{FFFD}'), "{row:?}");
 }
+
+/// Foreground of the first `⟳` cell on the frame row containing `needle`.
+fn marker_style(state: &mut ClientShellState, needle: &str) -> ratatui::style::Style {
+    let frame = state.compose(COLS, ROWS).expect("composed frame");
+    let buffer = frame.to_ratatui_buffer().expect("frame buffer");
+    let rows = screen_rows(&frame);
+    let y = rows
+        .iter()
+        .position(|row| row.contains(needle))
+        .unwrap_or_else(|| panic!("no row with {needle:?}:\n{}", rows.join("\n")));
+    let x = (0..buffer.area.width)
+        .find(|&x| buffer[(x, y as u16)].symbol() == "⟳")
+        .unwrap_or_else(|| panic!("no marker on row {:?}", rows[y]));
+    buffer[(x, y as u16)].style()
+}
+
+#[test]
+fn narrow_collapsed_group_header_keeps_marker_for_long_cjk_tab_name() {
+    let mut state = single_machine_state(true);
+    let mut snap = local_snapshot(true);
+    snap.tabs[0].label = "美术部负责全部角色与场景风格把控".into();
+    state.set_snapshot(Box::new(snap));
+    state
+        .collapsed_tab_groups
+        .insert("Style Feed Prototype · 美术部负责全部角色与场景风格把控".into());
+    state.sidebar_width = 22;
+    let panel = render_panel(&mut state);
+    let text = panel.join("\n");
+    eprintln!("=== narrow collapsed ===\n{text}\n===");
+
+    let header = row_with(&panel, "美术部");
+    assert!(
+        header.starts_with('▶'),
+        "collapsed header: {header:?}\n{text}"
+    );
+    assert!(
+        header.ends_with('⟳'),
+        "marker must survive clipping: {header:?}\n{text}"
+    );
+    // Collapsed: the agent rows are hidden, the header is the only hint.
+    assert!(!text.contains("art2"), "{text}");
+    assert!(!row_with(&panel, "后端").contains('⟳'), "{text}");
+}
+
+#[test]
+fn marker_uses_calm_color_and_dims_with_offline_endpoint() {
+    let (mut state, remote_id) = multi_machine_state();
+    for id in [ClientEndpointId::Local, remote_id.clone()] {
+        state.set_test_endpoint_agent_view(&id, None);
+    }
+    focus_endpoint(&mut state, &remote_id, "boot-68");
+    let blue = state.config.palette.blue;
+    let online_header = marker_style(&mut state, "主线开发 (");
+    let online_row = marker_style(&mut state, "开发一号");
+    assert_eq!(online_header.fg, Some(blue));
+    assert_eq!(online_row.fg, Some(blue));
+    assert!(!online_header.add_modifier.contains(Modifier::DIM));
+
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Reconnecting);
+    let overlay0 = state.config.palette.overlay0;
+    let offline_header = marker_style(&mut state, "主线开发 (");
+    let offline_row = marker_style(&mut state, "开发一号");
+    for style in [offline_header, offline_row] {
+        assert_eq!(
+            style.fg,
+            Some(overlay0),
+            "offline marker must dim like its row"
+        );
+        assert!(style.add_modifier.contains(Modifier::DIM));
+    }
+}
+
+#[test]
+fn later_snapshot_without_background_removes_markers() {
+    let mut state = single_machine_state(true);
+    assert!(render_panel(&mut state).join("\n").contains('⟳'));
+    let mut snap = local_snapshot(false);
+    snap.revision += 1;
+    state.set_snapshot(Box::new(snap));
+    let text = render_panel(&mut state).join("\n");
+    assert!(!text.contains('⟳'), "{text}");
+    assert!(row_with(&render_panel(&mut state), "美术部 (").ends_with("美术部 (3)"));
+}

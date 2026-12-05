@@ -1089,6 +1089,71 @@ pub struct ClientShellAgent {
     pub background_tasks: Option<u32>,
 }
 
+/// Frozen layout of the legacy binary `ServerMessage::ClientShellSnapshot`.
+///
+/// bincode encodes struct fields positionally, so this type (and
+/// [`BinaryClientShellAgent`]) must never change; it mirrors the
+/// `ClientShellSnapshot` layout shipped up to v0.9.5. Client-owned shells
+/// negotiate the JSON `shell.snapshot.v1` codec, which carries
+/// [`ClientShellSnapshot`] and is the only place new fields belong.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryClientShellSnapshot {
+    /// Changes whenever the endpoint process restarts.
+    pub boot_id: String,
+    /// Monotonic replacement revision within one endpoint boot.
+    pub revision: u64,
+    /// Endpoint startup/reload config warning, filtered for client-owned keybindings.
+    pub config_diagnostic: Option<String>,
+    /// Unseen announcement owned and persisted by this endpoint.
+    pub product_announcement: Option<ClientShellProductAnnouncement>,
+    /// Future-version update advertised by the endpoint.
+    pub update_available: Option<String>,
+    /// Endpoint-specific command shown in update instructions.
+    pub update_install_command: String,
+    /// Endpoint's normalized built-in keybindings, used only when a remote client selects server bindings.
+    pub server_keybindings_toml: Option<String>,
+    /// Whether the endpoint has a What's New entry, even if its body is unavailable.
+    pub latest_release_notes_available: bool,
+    /// Whether endpoint-owned integration assets need an update.
+    pub integration_updates_available: bool,
+    /// Endpoint-owned base directory used for new linked worktree checkouts.
+    pub worktree_directory: String,
+    /// Cached endpoint-owned notes used by the client-rendered overlay.
+    pub release_notes: Option<ClientShellReleaseNotes>,
+    pub focused_workspace_id: Option<String>,
+    pub focused_tab_id: Option<String>,
+    pub focused_pane_id: Option<String>,
+    pub tab_bar_right: Vec<ClientShellTabStatusSegment>,
+    pub tab_bar_right_separator: String,
+    pub agent_view_label: Option<String>,
+    pub agent_order: Vec<String>,
+    pub workspaces: Vec<ClientShellWorkspace>,
+    pub tabs: Vec<ClientShellTab>,
+    pub panes: Vec<ClientShellPane>,
+    pub agents: Vec<BinaryClientShellAgent>,
+    pub commands: Vec<ClientShellCommand>,
+}
+
+/// Agent row of [`BinaryClientShellSnapshot`]; frozen, see there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryClientShellAgent {
+    pub pane_id: String,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub name: Option<String>,
+    pub display_agent: Option<String>,
+    pub agent: Option<String>,
+    pub title: Option<String>,
+    pub terminal_title: Option<String>,
+    pub terminal_title_stripped: Option<String>,
+    #[serde(deserialize_with = "deserialize_client_shell_agent_status")]
+    pub agent_status: crate::api::schema::AgentStatus,
+    pub state_change_seq: u64,
+    pub state_labels: Vec<(String, String)>,
+    pub tokens: Vec<(String, String)>,
+    pub focused: bool,
+}
+
 /// Origin-relative geometry for one pane in a rendered pane surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bincode::Decode)]
 pub struct PaneSurfacePane {
@@ -1467,7 +1532,7 @@ pub enum ServerMessage {
     GraphicsTransmissionRetired { transfer_id: u64, image_id: u32 },
 
     /// Initial metadata for a client-owned shell.
-    ClientShellSnapshot(Box<ClientShellSnapshot>),
+    ClientShellSnapshot(Box<BinaryClientShellSnapshot>),
 
     /// Active-tab pane content rendered at a client-requested origin-relative size.
     PaneSurface(PaneSurfaceFrame),
@@ -2789,7 +2854,7 @@ mod tests {
 
     #[test]
     fn client_shell_snapshot_roundtrip() {
-        let msg = ServerMessage::ClientShellSnapshot(Box::new(ClientShellSnapshot {
+        let msg = ServerMessage::ClientShellSnapshot(Box::new(BinaryClientShellSnapshot {
             boot_id: "boot-1".into(),
             revision: 1,
             config_diagnostic: Some("endpoint config warning".into()),
@@ -2868,6 +2933,90 @@ mod tests {
         let (decoded, _): (ServerMessage, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    /// Minimal legacy binary snapshot with one agent, so per-agent layout
+    /// changes show up in the encoded bytes.
+    fn binary_snapshot_with_agent() -> BinaryClientShellSnapshot {
+        BinaryClientShellSnapshot {
+            boot_id: "b".into(),
+            revision: 7,
+            config_diagnostic: None,
+            product_announcement: None,
+            update_available: None,
+            update_install_command: String::new(),
+            server_keybindings_toml: None,
+            latest_release_notes_available: false,
+            integration_updates_available: false,
+            worktree_directory: String::new(),
+            release_notes: None,
+            focused_workspace_id: None,
+            focused_tab_id: None,
+            focused_pane_id: None,
+            tab_bar_right: Vec::new(),
+            tab_bar_right_separator: String::new(),
+            agent_view_label: None,
+            agent_order: vec!["w:p".into()],
+            workspaces: Vec::new(),
+            tabs: Vec::new(),
+            panes: Vec::new(),
+            agents: vec![BinaryClientShellAgent {
+                pane_id: "w:p".into(),
+                workspace_id: "w".into(),
+                tab_id: "w:t".into(),
+                name: Some("a".into()),
+                display_agent: None,
+                agent: Some("claude".into()),
+                title: None,
+                terminal_title: None,
+                terminal_title_stripped: None,
+                agent_status: crate::api::schema::AgentStatus::Idle,
+                state_change_seq: 3,
+                state_labels: Vec::new(),
+                tokens: Vec::new(),
+                focused: true,
+            }],
+            commands: Vec::new(),
+        }
+    }
+
+    /// Bytes of `binary_snapshot_with_agent()` as encoded by the v0.9.5
+    /// layout (db94f7d5). A mismatch means the frozen binary type changed.
+    const BINARY_SNAPSHOT_WITH_AGENT_HEX: &str = "0c0162070000000000000000000000000000000103773a700000000103773a70017703773a74010161000106636c61756465000000000300000100";
+
+    #[test]
+    fn binary_client_shell_snapshot_layout_is_frozen() {
+        let msg = ServerMessage::ClientShellSnapshot(Box::new(binary_snapshot_with_agent()));
+        let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
+        let hex = encoded
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(hex, BINARY_SNAPSHOT_WITH_AGENT_HEX);
+        let (decoded, _): (ServerMessage, _) =
+            bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
+        assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn json_snapshot_agents_are_compatible_in_both_directions() {
+        // Old endpoint -> new client: the field is absent and reads as None.
+        let old_json = serde_json::to_value(binary_snapshot_with_agent()).unwrap();
+        assert!(old_json["agents"][0].get("background_tasks").is_none());
+        let new: ClientShellSnapshot = serde_json::from_value(old_json.clone()).unwrap();
+        assert_eq!(new.agents.len(), 1);
+        assert_eq!(new.agents[0].background_tasks, None);
+        assert_eq!(new.agents[0].pane_id, "w:p");
+
+        // New endpoint -> old client: the extra field is ignored.
+        let mut extended = new.clone();
+        extended.agents[0].background_tasks = Some(2);
+        let new_json = serde_json::to_value(&extended).unwrap();
+        assert_eq!(new_json["agents"][0]["background_tasks"], 2);
+        let old: BinaryClientShellSnapshot = serde_json::from_value(new_json.clone()).unwrap();
+        assert_eq!(old, binary_snapshot_with_agent());
+        let round: ClientShellSnapshot = serde_json::from_value(new_json).unwrap();
+        assert_eq!(round.agents[0].background_tasks, Some(2));
     }
 
     #[test]

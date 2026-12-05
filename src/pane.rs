@@ -333,32 +333,74 @@ async fn publish_codex_prompt_observation(
     }
 }
 
+static NEXT_BACKGROUND_OBSERVER: AtomicU64 = AtomicU64::new(1);
+
+/// Identity of one pane runtime's background-task observations. Events carry
+/// it so a queued observation from a replaced/restarted runtime is rejected.
+fn next_background_observer() -> u64 {
+    NEXT_BACKGROUND_OBSERVER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Per-detection-task background-task state: what was last published and
+/// whether the current text was already parsed.
+struct BackgroundTaskTracker {
+    observer: u64,
+    published: Option<u32>,
+    parsed_for: Option<Option<Agent>>,
+}
+
+impl BackgroundTaskTracker {
+    fn new(observer: u64) -> Self {
+        Self {
+            observer,
+            published: None,
+            parsed_for: None,
+        }
+    }
+
+    /// The app clears its copy when the agent changes; mirror that here.
+    fn agent_changed(&mut self) {
+        self.published = None;
+        self.parsed_for = None;
+    }
+}
+
 /// Publishes the background-task count only when it changes. The count is
 /// orthogonal to agent state: an idle agent may still own running shells.
+/// Text is parsed only when it changed (or the agent did); chrome that is not
+/// visible keeps the last published value.
 async fn publish_background_tasks_observation(
     state_events: &mpsc::Sender<AppEvent>,
     pane_id: PaneId,
+    tracker: &mut BackgroundTaskTracker,
     agent: Option<Agent>,
     content: &str,
-    detection: Option<&crate::detect::AgentDetection>,
+    content_changed: bool,
     process_exited: bool,
-    last_count: &mut Option<u32>,
 ) {
     let count = if process_exited {
+        tracker.parsed_for = None;
         None
-    } else if detection.is_none() {
-        // Agent-owned viewers (e.g. transcript) hide the live footer; keep
-        // the last observation instead of flickering the marker off.
-        return;
     } else {
-        crate::detect::background::detect_background_tasks(agent, content)
+        if !content_changed && tracker.parsed_for == Some(agent) {
+            return;
+        }
+        tracker.parsed_for = Some(agent);
+        match crate::detect::background::observe_background_tasks(agent, content) {
+            crate::detect::background::BackgroundObservation::Hidden => return,
+            crate::detect::background::BackgroundObservation::Visible(count) => count,
+        }
     };
-    if count == *last_count {
+    if count == tracker.published {
         return;
     }
-    *last_count = count;
+    tracker.published = count;
     if let Err(err) = state_events
-        .send(AppEvent::BackgroundTasksObserved { pane_id, count })
+        .send(AppEvent::BackgroundTasksObserved {
+            pane_id,
+            observer: tracker.observer,
+            count,
+        })
         .await
     {
         warn!(pane = pane_id.raw(), %err, "failed to deliver background task observation");
@@ -960,6 +1002,7 @@ fn probe_foreground_process(pid: u32, foreground_pgid: Option<u32>) -> ProcessPr
 #[allow(clippy::too_many_arguments)]
 fn spawn_basic_detection_task(
     pane_id: PaneId,
+    background_observer: u64,
     child_pid: Arc<AtomicU32>,
     terminal: Arc<PaneTerminal>,
     content_seq: Arc<AtomicU64>,
@@ -997,7 +1040,7 @@ fn spawn_basic_detection_task(
         let mut agent_startup_grace_until = None;
         let mut pending_idle = PendingIdleConfirmation::default();
         let mut last_codex_prompt_ready = false;
-        let mut last_background_tasks: Option<u32> = None;
+        let mut background_tasks = BackgroundTaskTracker::new(background_observer);
         let mut last_self_reported_shell_check = None;
         let mut agent_job = AgentJobTracker::default();
 
@@ -1015,8 +1058,7 @@ fn spawn_basic_detection_task(
                         &mut last_codex_prompt_ready,
                     ).await;
                     publish_background_tasks_observation(
-                        &state_events, pane_id, None, "", None, true,
-                        &mut last_background_tasks,
+                        &state_events, pane_id, &mut background_tasks, None, "", false, true,
                     ).await;
                     agent_presence = AgentDetectionPresence::from_agent(None);
                     state = AgentState::Unknown;
@@ -1138,7 +1180,7 @@ fn spawn_basic_detection_task(
                     if agent_changed {
                         pending_idle.clear();
                         last_codex_prompt_ready = false;
-                        last_background_tasks = None;
+                        background_tasks.agent_changed();
                         last_screen_scan_detection_content_seq = None;
                         // A replacement agent must not inherit OSC evidence
                         // from the previous process; a first acquisition keeps
@@ -1236,11 +1278,11 @@ fn spawn_basic_detection_task(
             publish_background_tasks_observation(
                 &state_events,
                 pane_id,
+                &mut background_tasks,
                 agent,
                 content,
-                screen_detection.as_ref(),
+                content_changed,
                 process_exited,
-                &mut last_background_tasks,
             )
             .await;
             let Some(screen_detection) = screen_detection else {
@@ -1563,6 +1605,8 @@ pub struct PaneRuntime {
     self_reported_agent_active: Arc<AtomicBool>,
     detect_reset_notify: Arc<Notify>,
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
+    /// Identity carried by this runtime's background-task observations.
+    background_observer: u64,
     preserve_processes_on_drop: bool,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
@@ -2695,8 +2739,10 @@ impl PaneRuntime {
 
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
+        let background_observer = next_background_observer();
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
             pane_id,
+            background_observer,
             child_pid.clone(),
             terminal.clone(),
             content_seq.clone(),
@@ -2724,6 +2770,7 @@ impl PaneRuntime {
             self_reported_agent_active,
             detect_reset_notify,
             pending_release,
+            background_observer: background_observer,
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(detect_handle),
@@ -2890,6 +2937,7 @@ impl PaneRuntime {
         };
 
         // --- Detection task ---
+        let background_observer = next_background_observer();
         let (detect_handle, detect_reset_notify, pending_release) = if agent_detection
             == AgentDetection::Enabled
         {
@@ -2938,7 +2986,7 @@ impl PaneRuntime {
                 let mut agent_startup_grace_until = None;
                 let mut pending_idle = PendingIdleConfirmation::default();
                 let mut last_codex_prompt_ready = false;
-                let mut last_background_tasks: Option<u32> = None;
+                let mut background_tasks = BackgroundTaskTracker::new(background_observer);
                 let mut last_self_reported_shell_check = None;
                 let mut agent_job = AgentJobTracker::default();
 
@@ -2966,8 +3014,7 @@ impl PaneRuntime {
                                 &mut last_codex_prompt_ready,
                             ).await;
                             publish_background_tasks_observation(
-                                &state_events, pane_id, None, "", None, true,
-                                &mut last_background_tasks,
+                                &state_events, pane_id, &mut background_tasks, None, "", false, true,
                             ).await;
                             agent_presence = AgentDetectionPresence::from_agent(None);
                             state = AgentState::Unknown;
@@ -3125,7 +3172,7 @@ impl PaneRuntime {
                                 {
                                     pending_idle.clear();
                                     last_codex_prompt_ready = false;
-                                    last_background_tasks = None;
+                                    background_tasks.agent_changed();
                                     last_screen_scan_detection_content_seq = None;
                                     // A replacement agent must not inherit OSC
                                     // evidence from the previous process; a first
@@ -3260,11 +3307,11 @@ impl PaneRuntime {
                     publish_background_tasks_observation(
                         &state_events,
                         pane_id,
+                        &mut background_tasks,
                         agent,
                         content,
-                        screen_detection.as_ref(),
+                        content_changed,
                         process_exited,
-                        &mut last_background_tasks,
                     )
                     .await;
                     let Some(screen_detection) = screen_detection else {
@@ -3353,10 +3400,16 @@ impl PaneRuntime {
             self_reported_agent_active,
             detect_reset_notify,
             pending_release,
+            background_observer: background_observer,
             preserve_processes_on_drop: false,
             compression,
             detect_handle,
         })
+    }
+
+    /// Identity this runtime's background-task observations carry.
+    pub fn background_observer(&self) -> u64 {
+        self.background_observer
     }
 
     pub fn begin_graceful_release(&self, agent: Agent) {
@@ -3991,6 +4044,7 @@ impl PaneRuntime {
         let (events, receiver) = mpsc::channel(8);
         let (handle, reset, release) = spawn_basic_detection_task(
             self.pane_id,
+            self.background_observer,
             self.child_pid.clone(),
             self.terminal.clone(),
             self.content_seq.clone(),
@@ -4146,6 +4200,7 @@ impl PaneRuntime {
                 self_reported_agent_active: Arc::new(AtomicBool::new(false)),
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
+                background_observer: next_background_observer(),
                 preserve_processes_on_drop: true,
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
@@ -5498,6 +5553,7 @@ mod tests {
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
+            background_observer: next_background_observer(),
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
@@ -5538,6 +5594,7 @@ mod tests {
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
+            background_observer: next_background_observer(),
             preserve_processes_on_drop: true,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
@@ -6802,6 +6859,106 @@ mod tests {
                 process_exited: false,
                 observed_at: _,
             } if delivered_pane == pane_id
+        ));
+    }
+
+    #[tokio::test]
+    async fn background_task_tracker_publishes_changes_only_from_visible_chrome() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let pane_id = PaneId::from_raw(7);
+        let mut tracker = BackgroundTaskTracker::new(99);
+        let rule = "─".repeat(40);
+        let screen = |footer: &str| {
+            format!(
+                "⏺ Done.
+{rule}
+❯ 
+{rule}
+  {footer}
+"
+            )
+        };
+        let two = screen("⏵⏵ auto mode on · 2 shells · ↓ to manage");
+        let claude = Some(Agent::Claude);
+
+        publish_background_tasks_observation(
+            &tx,
+            pane_id,
+            &mut tracker,
+            claude,
+            &two.clone(),
+            true,
+            false,
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::BackgroundTasksObserved {
+                observer: 99,
+                count: Some(2),
+                ..
+            })
+        ));
+        // Unchanged text is not re-parsed or re-published.
+        publish_background_tasks_observation(
+            &tx,
+            pane_id,
+            &mut tracker,
+            claude,
+            &two.clone(),
+            false,
+            false,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+        // Hidden chrome (transcript viewer) keeps the last value.
+        let transcript = "⏺ Done.
+  Showing detailed transcript · ctrl+o to toggle
+"
+        .to_string();
+        publish_background_tasks_observation(
+            &tx,
+            pane_id,
+            &mut tracker,
+            claude,
+            &transcript,
+            true,
+            false,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+        // Visible footer without shells clears it.
+        publish_background_tasks_observation(
+            &tx,
+            pane_id,
+            &mut tracker,
+            claude,
+            &screen("⏵⏵ auto mode on"),
+            true,
+            false,
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::BackgroundTasksObserved { count: None, .. })
+        ));
+        // Process exit clears regardless of text.
+        publish_background_tasks_observation(
+            &tx,
+            pane_id,
+            &mut tracker,
+            claude,
+            &two.clone(),
+            true,
+            false,
+        )
+        .await;
+        assert!(rx.try_recv().is_ok());
+        publish_background_tasks_observation(&tx, pane_id, &mut tracker, claude, &two, false, true)
+            .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::BackgroundTasksObserved { count: None, .. })
         ));
     }
 

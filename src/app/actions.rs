@@ -1466,16 +1466,9 @@ impl AppState {
                 })
                 .into_iter()
                 .collect(),
-            AppEvent::BackgroundTasksObserved { pane_id, count } => {
-                if let Some(terminal) = self
-                    .workspaces
-                    .iter()
-                    .find_map(|ws| ws.pane_state(pane_id))
-                    .map(|pane| pane.attached_terminal_id.clone())
-                    .and_then(|terminal_id| self.terminals.get_mut(&terminal_id))
-                {
-                    terminal.observe_background_tasks(count);
-                }
+            AppEvent::BackgroundTasksObserved { pane_id, count, .. } => {
+                // Runtime identity is validated by `App` before this point.
+                self.observe_background_tasks(pane_id, count);
                 Vec::new()
             }
             AppEvent::StateChanged {
@@ -1682,6 +1675,22 @@ impl AppState {
             AppEvent::TabBarCommandFinished { .. } => Vec::new(),
             AppEvent::PluginCommandFinished { .. } => Vec::new(),
         }
+    }
+
+    /// Stores the background-task count for the pane's attached terminal.
+    /// Returns true when the stored value changed.
+    pub(crate) fn observe_background_tasks(&mut self, pane_id: PaneId, count: Option<u32>) -> bool {
+        let Some(terminal_id) = self
+            .workspaces
+            .iter()
+            .find_map(|ws| ws.pane_state(pane_id))
+            .map(|pane| pane.attached_terminal_id.clone())
+        else {
+            return false;
+        };
+        self.terminals
+            .get_mut(&terminal_id)
+            .is_some_and(|terminal| terminal.observe_background_tasks(count))
     }
 
     fn update_terminal_state<F>(&mut self, pane_id: PaneId, update: F) -> Option<PaneStateUpdate>
@@ -3301,6 +3310,7 @@ mod tests {
         idle(&mut app, Some(Agent::Claude));
         let updates = app.handle_app_event(AppEvent::BackgroundTasksObserved {
             pane_id,
+            observer: 1,
             count: Some(2),
         });
         assert!(
@@ -3313,6 +3323,7 @@ mod tests {
 
         app.handle_app_event(AppEvent::BackgroundTasksObserved {
             pane_id,
+            observer: 1,
             count: None,
         });
         assert_eq!(app.terminals[&terminal_id].background_tasks(), None);
@@ -3320,6 +3331,7 @@ mod tests {
         // A different agent taking over the pane drops the old observation.
         app.handle_app_event(AppEvent::BackgroundTasksObserved {
             pane_id,
+            observer: 1,
             count: Some(1),
         });
         idle(&mut app, Some(Agent::Codex));

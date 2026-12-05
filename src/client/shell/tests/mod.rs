@@ -245,6 +245,9 @@ fn surface_with_popup() -> PaneSurfaceFrame {
     surface
 }
 
+mod agent_panel_background;
+mod agent_panel_multi_machine;
+mod agent_panel_rendering;
 mod agents_worktrees_notifications;
 mod chrome_context;
 mod close_pane;
@@ -262,8 +265,5 @@ mod mobile;
 mod mouse_selection;
 mod popup_focus_projection;
 mod startup_overlays;
-mod agent_panel_background;
-mod agent_panel_multi_machine;
-mod agent_panel_rendering;
 mod workspace_colors;
 mod workspace_features;

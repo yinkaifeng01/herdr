@@ -311,6 +311,8 @@ impl App {
 
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+            // A new runtime starts without background work of its own.
+            terminal.observe_background_tasks(None);
             terminal.pending_agent_resume_plan = None;
             terminal.respawn_shell_on_exit = false;
         }
