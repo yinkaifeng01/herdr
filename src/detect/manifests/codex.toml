@@ -113,9 +113,12 @@ visible_working = true
 # sit below the status. Require the live timer suffix with no later response.
 # Newer Codex (v0.174+) draws a full-width `─` border above the composer, which
 # lands at the end of this region. Allow only a trailing line made entirely of
-# `─`; `─ Worked for …` turn separators still end the match.
+# `─`. Continuation lines after the timer (indented or not) must not start
+# with `─` or `▸`: v0.174 marks a finished turn with `▸ Worked for …` (older
+# builds with `─ Worked for …`), and the live status line itself is removed
+# when the turn ends.
 any = [{ contains = [" to interrupt)"] }, { contains = ["s)"] }]
-regex = ['(?m)^(?:[•◦][ \t]+)?[^\s›•◦■✗✓─][^\r\n]* \((?:[0-9]+[hm] )*[0-9]+s(?: • [^\r\n]+? to interrupt)?\)(?: · [^\r\n]*)?(?:\r?\n(?:[^•◦›■✗✓─\r\n][^\r\n]*|•[ \t]+(?:Queued\s+follow-up\s+inputs|Messages\s+to\s+be\s+submitted\s+after\s+next\s+tool\s+call(?:\s+\(press\s+[^\r\n]+?\s+to\s+interrupt\s+and\s+send\s+immediately\))?|Messages\s+to\s+be\s+submitted\s+at\s+end\s+of\s+turn)|›[⠁⠂⠄⠈⠐⠠⡀⢀][^\r\n]*)?)*(?:\r?\n[ \t]*─+[ \t]*)?\s*\z']
+regex = ['(?m)^(?:[•◦][ \t]+)?[^\s›•◦■✗✓─][^\r\n]* \((?:[0-9]+[hm] )*[0-9]+s(?: • [^\r\n]+? to interrupt)?\)(?: · [^\r\n]*)?(?:\r?\n(?:[^\s•◦›■✗✓─▸][^\r\n]*|[ \t]+(?:[^\s─▸][^\r\n]*)?|•[ \t]+(?:Queued\s+follow-up\s+inputs|Messages\s+to\s+be\s+submitted\s+after\s+next\s+tool\s+call(?:\s+\(press\s+[^\r\n]+?\s+to\s+interrupt\s+and\s+send\s+immediately\))?|Messages\s+to\s+be\s+submitted\s+at\s+end\s+of\s+turn)|›[⠁⠂⠄⠈⠐⠠⡀⢀][^\r\n]*)?)*(?:\r?\n[ \t]*─+[ \t]*)?\s*\z']
 # A failed reconnect keeps its final elapsed timer but is no longer working.
 not = [{ line_regex = ['^(?:[•◦][ \t]+)?Reconnect failed — check the endpoint, then relaunch \([0-9hms ]+\)$'] }]
 

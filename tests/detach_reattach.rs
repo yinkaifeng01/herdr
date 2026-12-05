@@ -1,10 +1,10 @@
 //! Integration tests for detach/reattach flow.
 //!
 
+#![cfg(unix)]
+
 #[path = "support/isolated_env.rs"]
 mod isolated_env;
-
-#![cfg(unix)]
 
 pub mod support;
 

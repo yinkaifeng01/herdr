@@ -1,9 +1,9 @@
 //! Integration tests for auto-detect launch behavior.
 
+#![cfg(all(unix, not(target_os = "macos")))]
+
 #[path = "support/isolated_env.rs"]
 mod isolated_env;
-
-#![cfg(all(unix, not(target_os = "macos")))]
 
 pub mod support;
 

@@ -1,9 +1,9 @@
 //! Gate B integration tests for the ClientShell protocol.
 
+#![cfg(unix)]
+
 #[path = "support/isolated_env.rs"]
 mod isolated_env;
-
-#![cfg(unix)]
 
 pub mod support;
 
