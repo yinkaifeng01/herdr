@@ -28,38 +28,165 @@ pub fn app_dir_name() -> &'static str {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join(app_dir_name());
+    #[cfg(test)]
+    if let Some(root) = test_dirs::explicit_root(test_dirs::Kind::Config) {
+        return root.join(app_dir_name());
+    }
+    if let Some(dir) = env_path("XDG_CONFIG_HOME") {
+        return dir.join(app_dir_name());
     }
     #[cfg(test)]
-    return test_fallback_root().join("config").join(app_dir_name());
+    return test_dirs::fallback_root()
+        .join("config")
+        .join(app_dir_name());
     #[cfg(not(test))]
     platform_config_dir()
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
-        return PathBuf::from(dir).join(app_dir_name());
+    #[cfg(test)]
+    if let Some(root) = test_dirs::explicit_root(test_dirs::Kind::State) {
+        return root.join(app_dir_name());
+    }
+    if let Some(dir) = env_path("XDG_STATE_HOME") {
+        return dir.join(app_dir_name());
     }
     #[cfg(test)]
-    return test_fallback_root().join("state").join(app_dir_name());
+    return test_dirs::fallback_root()
+        .join("state")
+        .join(app_dir_name());
     #[cfg(not(test))]
     platform_state_dir()
 }
 
+/// A path taken from the environment. Production builds accept any value; test
+/// builds only accept paths inside the temp directory (see [`test_dirs`]).
+fn env_path(var: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var(var).ok()?);
+    #[cfg(test)]
+    if !test_dirs::env_path_allowed(&path) {
+        return None;
+    }
+    Some(path)
+}
+
 /// Unit tests must never resolve to the user's real config/state directories.
 ///
-/// Tests isolate themselves by pointing `XDG_CONFIG_HOME`/`XDG_STATE_HOME` at a
-/// temp dir, but many test modules mutate those variables under *different*
-/// locks. A test that writes a file while another test has just removed the
-/// override would otherwise fall back to `%APPDATA%\herdr` /
-/// `%LOCALAPPDATA%\herdr` (or `~/.config/herdr`), and in `--release` test
-/// builds `app_dir_name()` is the production `herdr`. That is how detection
+/// Tests isolate themselves by pointing `XDG_CONFIG_HOME`/`XDG_STATE_HOME` (or
+/// `HERDR_CONFIG_PATH`) at a temp dir, but many test modules mutate those
+/// variables under *different* locks, and the test process may also inherit
+/// values that point at a live install. Falling back to `%APPDATA%\herdr` /
+/// `%LOCALAPPDATA%\herdr` (or `~/.config/herdr`) — and in `--release` test
+/// builds `app_dir_name()` is the production `herdr` — is how detection
 /// manifest fixtures (`agent-detection/codex.toml`) leaked into a live install
-/// and pinned every Codex pane to idle.
+/// and pinned every Codex pane to idle. In test builds:
+///
+/// - a thread-local explicit root ([`with_test_dirs`]) wins over everything, so
+///   a test that writes files resolves one stable path for its whole operation
+///   regardless of what other threads do to the environment;
+/// - environment paths are honored only inside the temp directory, so
+///   inherited or restored values that point at a live install are ignored;
+/// - otherwise paths resolve under a per-process unique temp root.
 #[cfg(test)]
-fn test_fallback_root() -> PathBuf {
-    std::env::temp_dir().join(format!("herdr-test-fallback-{}", std::process::id()))
+pub(crate) mod test_dirs {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    const FALLBACK_PREFIX: &str = "herdr-test-fallback-";
+    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Kind {
+        Config,
+        State,
+    }
+
+    thread_local! {
+        static EXPLICIT: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn explicit_root(kind: Kind) -> Option<PathBuf> {
+        EXPLICIT.with(|roots| {
+            roots.borrow().as_ref().map(|(config, state)| match kind {
+                Kind::Config => config.clone(),
+                Kind::State => state.clone(),
+            })
+        })
+    }
+
+    /// Run `f` with config/state roots fixed for this thread. The roots play the
+    /// role of `XDG_CONFIG_HOME`/`XDG_STATE_HOME` (`app_dir_name()` is appended).
+    pub(crate) fn with_test_dirs<T>(
+        config_root: &Path,
+        state_root: &Path,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore(Option<(PathBuf, PathBuf)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = self.0.take();
+                EXPLICIT.with(|roots| *roots.borrow_mut() = previous);
+            }
+        }
+        let previous = EXPLICIT.with(|roots| {
+            roots
+                .borrow_mut()
+                .replace((config_root.to_path_buf(), state_root.to_path_buf()))
+        });
+        let _restore = Restore(previous);
+        f()
+    }
+
+    pub(crate) fn env_path_allowed(path: &Path) -> bool {
+        if path.starts_with(std::env::temp_dir()) {
+            return true;
+        }
+        // Some tests keep socket paths short with `/tmp` on hosts whose temp
+        // dir is long (macOS `TMPDIR`).
+        cfg!(unix) && path.starts_with("/tmp")
+    }
+
+    /// Unique per test process (pid + start time, so PID reuse cannot pick up a
+    /// previous run's files). Roots older than a day are swept on first use;
+    /// libtest has no exit hook, and a killed run would leak them anyway.
+    pub(crate) fn fallback_root() -> PathBuf {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        ROOT.get_or_init(|| {
+            let temp = std::env::temp_dir();
+            sweep_stale(&temp);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default();
+            temp.join(format!("{FALLBACK_PREFIX}{}-{nanos}", std::process::id()))
+        })
+        .clone()
+    }
+
+    fn sweep_stale(temp: &Path) {
+        let Ok(entries) = std::fs::read_dir(temp) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(FALLBACK_PREFIX)
+            {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STALE_AFTER);
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -218,8 +345,12 @@ pub(super) fn resolve_config_relative_path(path: &Path) -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
-    if let Ok(path) = std::env::var(CONFIG_PATH_ENV_VAR) {
-        return PathBuf::from(path);
+    #[cfg(test)]
+    if test_dirs::explicit_root(test_dirs::Kind::Config).is_some() {
+        return config_dir().join("config.toml");
+    }
+    if let Some(path) = env_path(CONFIG_PATH_ENV_VAR) {
+        return path;
     }
     config_dir().join("config.toml")
 }
@@ -776,36 +907,73 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 mod tests {
     use super::*;
 
-    /// Regression: with the XDG overrides cleared (as concurrently running
-    /// tests in other modules do), test builds must still resolve to a temp
-    /// sandbox and never to the user's live herdr config/state directories.
+    /// The summary names the config file from `config_path()`. Resolve it
+    /// against a thread-local root so tests that set `HERDR_CONFIG_PATH`
+    /// concurrently (under other locks) cannot change the expected name.
+    fn summary_for_default_config(diagnostics: &[String]) -> Option<String> {
+        let root = std::env::temp_dir().join("herdr-summary-default-config");
+        test_dirs::with_test_dirs(&root, &root, || config_diagnostic_summary(diagnostics))
+    }
+
+    /// Explicit per-thread roots win over whatever the environment holds, so
+    /// the resolved paths can be asserted exactly even while other tests
+    /// mutate XDG variables concurrently.
     #[test]
-    fn test_builds_never_fall_back_to_live_user_dirs() {
+    fn explicit_test_dirs_resolve_exactly_and_restore() {
+        let base = std::env::temp_dir().join(format!("herdr-explicit-dirs-{}", std::process::id()));
+        let (config_root, state_root) = (base.join("config"), base.join("state"));
+        let inner = base.join("inner");
+        test_dirs::with_test_dirs(&config_root, &state_root, || {
+            assert_eq!(config_dir(), config_root.join(app_dir_name()));
+            assert_eq!(state_dir(), state_root.join(app_dir_name()));
+            test_dirs::with_test_dirs(&inner, &inner, || {
+                assert_eq!(config_dir(), inner.join(app_dir_name()));
+            });
+            assert_eq!(config_dir(), config_root.join(app_dir_name()));
+        });
+        assert!(test_dirs::explicit_root(test_dirs::Kind::Config).is_none());
+    }
+
+    /// Inherited or restored environment values that point at a live install
+    /// (anything outside the temp dir) are ignored by test builds.
+    #[test]
+    fn test_builds_ignore_env_paths_outside_temp() {
+        assert!(!test_dirs::env_path_allowed(&platform_config_dir()));
+        assert!(!test_dirs::env_path_allowed(&platform_state_dir()));
+        let live_xdg_root = platform_config_dir()
+            .parent()
+            .expect("platform dir has a parent")
+            .to_path_buf();
+        assert!(!test_dirs::env_path_allowed(&live_xdg_root));
+        assert!(test_dirs::env_path_allowed(
+            &std::env::temp_dir().join("herdr-some-test").join("config")
+        ));
+    }
+
+    /// With no explicit root and no acceptable env value, paths resolve to
+    /// exactly `<unique fallback>/{config,state}/<app>`.
+    #[test]
+    fn test_builds_fall_back_to_unique_temp_root() {
+        let fallback = test_dirs::fallback_root();
+        assert!(fallback.starts_with(std::env::temp_dir()), "{fallback:?}");
+        let name = fallback.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(&format!("herdr-test-fallback-{}-", std::process::id())),
+            "{name}"
+        );
+        assert_eq!(test_dirs::fallback_root(), fallback, "stable per process");
+
+        // Point the env at a live dir: test builds must ignore it.
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let live_root = platform_config_dir().parent().unwrap().to_path_buf();
         let old_config = std::env::var_os("XDG_CONFIG_HOME");
-        let old_state = std::env::var_os("XDG_STATE_HOME");
-        std::env::remove_var("XDG_CONFIG_HOME");
-        std::env::remove_var("XDG_STATE_HOME");
-        let fallback = test_fallback_root();
-        let config = config_dir();
-        let state = state_dir();
+        std::env::set_var("XDG_CONFIG_HOME", &live_root);
+        let resolved = env_path("XDG_CONFIG_HOME");
         match old_config {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
-        match old_state {
-            Some(value) => std::env::set_var("XDG_STATE_HOME", value),
-            None => std::env::remove_var("XDG_STATE_HOME"),
-        }
-        // Another module's test may set its own XDG dir concurrently; either
-        // way the result must not be the live platform directory.
-        for (resolved, live) in [
-            (&config, platform_config_dir()),
-            (&state, platform_state_dir()),
-        ] {
-            assert_ne!(resolved, &live, "test build resolved to live dir");
-        }
-        assert!(fallback.starts_with(std::env::temp_dir()));
+        assert_eq!(resolved, None, "live XDG root must be ignored");
     }
 
     #[test]
@@ -844,7 +1012,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml; herdr config check")
         );
     }
@@ -857,7 +1025,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml has unknown keys; herdr config check")
         );
     }
@@ -870,7 +1038,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml; herdr config check")
         );
     }
@@ -883,7 +1051,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml invalid; using defaults; herdr config check")
         );
     }
@@ -892,14 +1060,14 @@ mod tests {
     fn config_diagnostic_summary_reports_unreadable_config_impact() {
         let startup = vec!["config read error: permission denied; using defaults".to_string()];
         assert_eq!(
-            config_diagnostic_summary(&startup).as_deref(),
+            summary_for_default_config(&startup).as_deref(),
             Some("config.toml unreadable; using defaults; herdr config check")
         );
 
         let reload =
             vec!["config read error: permission denied; keeping current config".to_string()];
         assert_eq!(
-            config_diagnostic_summary(&reload).as_deref(),
+            summary_for_default_config(&reload).as_deref(),
             Some("config.toml unreadable; keeping current config; herdr config check")
         );
     }
@@ -912,7 +1080,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml invalid; keeping current config; herdr config check")
         );
     }

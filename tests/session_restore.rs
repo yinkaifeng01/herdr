@@ -1,6 +1,9 @@
 //! Session restore must not wait for optional repository metadata.
 #![cfg(unix)]
 
+#[path = "support/isolated_env.rs"]
+mod isolated_env;
+
 pub mod support;
 
 use std::fs;

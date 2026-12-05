@@ -1,5 +1,8 @@
 //! Cross-area integration tests for end-to-end persistence flows.
 
+#[path = "support/isolated_env.rs"]
+mod isolated_env;
+
 #![cfg(unix)]
 
 pub mod support;

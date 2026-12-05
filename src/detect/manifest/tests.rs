@@ -53,8 +53,13 @@ fn with_manifest_dirs<T>(name: &str, f: impl FnOnce() -> T) -> T {
     let _ = std::fs::remove_dir_all(&base);
     std::env::set_var("XDG_CONFIG_HOME", &config_dir);
     std::env::set_var("XDG_STATE_HOME", &state_dir);
-    reload_manifests();
-    let result = f();
+    // The env vars cover any helper thread; the explicit thread-local roots keep
+    // every read/write/reload on this thread on one path even if another test
+    // module clears or replaces the XDG variables mid-operation.
+    let result = crate::config::test_dirs::with_test_dirs(&config_dir, &state_dir, || {
+        reload_manifests();
+        f()
+    });
     match old_config {
         Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
         None => std::env::remove_var("XDG_CONFIG_HOME"),
@@ -914,7 +919,8 @@ contains = ["active"]
 // working fallback must still see the live `Working (…)` timer above it.
 // ---------------------------------------------------------------------------
 
-const CODEX_BORDER: &str = "───────────────────────────────────────────────────────────────────────────";
+const CODEX_BORDER: &str =
+    "───────────────────────────────────────────────────────────────────────────";
 
 /// Real `--source detection` tail captured from Codex CLI v0.174.0 mid-turn.
 fn codex_v0174_screen(status_block: &str) -> String {
@@ -974,9 +980,7 @@ fn bundled_codex_v0174_finished_turn_separator_is_not_working() {
     let explain = bundled_codex_explain("codex-v0174-finished", &screen);
     assert_ne!(explain.state, AgentState::Working, "{explain:#?}");
 
-    let screen = codex_v0174_screen(
-        "Working (1m 21s • esc to interrupt)\n\n• 审查完成。\n\n",
-    );
+    let screen = codex_v0174_screen("Working (1m 21s • esc to interrupt)\n\n• 审查完成。\n\n");
     let explain = bundled_codex_explain("codex-v0174-finished-reply", &screen);
     assert_ne!(explain.state, AgentState::Working, "{explain:#?}");
 }

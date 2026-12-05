@@ -1,3 +1,6 @@
+#[path = "support/isolated_env.rs"]
+mod isolated_env;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};

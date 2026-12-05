@@ -137,11 +137,56 @@ fn local_snapshot() -> ClientShellSnapshot {
         tab("gym_t1", "gym", 1, "1"),
     ];
     snap.agents = vec![
-        agent("sfp:p1", "sfp", "sfp_t1", "画布", Some("claude"), None, AgentStatus::Working, 1),
-        agent("gym:p1", "gym", "gym_t1", "gym-a", Some("codex"), None, AgentStatus::Blocked, 2),
-        agent("sfp:p2", "sfp", "sfp_t2", "api", Some("codex"), None, AgentStatus::Idle, 3),
-        agent("sfp:p3", "sfp", "sfp_t1", "样式", Some("claude"), None, AgentStatus::Blocked, 4),
-        agent("gym:p2", "gym", "gym_t1", "gym-b", Some("claude"), None, AgentStatus::Working, 5),
+        agent(
+            "sfp:p1",
+            "sfp",
+            "sfp_t1",
+            "画布",
+            Some("claude"),
+            None,
+            AgentStatus::Working,
+            1,
+        ),
+        agent(
+            "gym:p1",
+            "gym",
+            "gym_t1",
+            "gym-a",
+            Some("codex"),
+            None,
+            AgentStatus::Blocked,
+            2,
+        ),
+        agent(
+            "sfp:p2",
+            "sfp",
+            "sfp_t2",
+            "api",
+            Some("codex"),
+            None,
+            AgentStatus::Idle,
+            3,
+        ),
+        agent(
+            "sfp:p3",
+            "sfp",
+            "sfp_t1",
+            "样式",
+            Some("claude"),
+            None,
+            AgentStatus::Blocked,
+            4,
+        ),
+        agent(
+            "gym:p2",
+            "gym",
+            "gym_t1",
+            "gym-b",
+            Some("claude"),
+            None,
+            AgentStatus::Working,
+            5,
+        ),
     ];
     finish(snap, "boot-local", "sfp")
 }
@@ -159,10 +204,46 @@ fn remote_68_snapshot() -> ClientShellSnapshot {
     ];
     snap.agents = vec![
         // Remote agent detected only through display_agent: kind must still show.
-        agent("ic:p1", "ic", "ic_t1", "开发一号", None, Some("codex"), AgentStatus::Working, 1),
-        agent("ic:p2", "ic", "ic_t2", "设计师", Some("claude"), None, AgentStatus::Idle, 2),
-        agent("other:p1", "other", "other_t1", "should-not-show", Some("claude"), None, AgentStatus::Blocked, 3),
-        agent("ic:p3", "ic", "ic_t1", "reviewer", Some("codex"), None, AgentStatus::Blocked, 4),
+        agent(
+            "ic:p1",
+            "ic",
+            "ic_t1",
+            "开发一号",
+            None,
+            Some("codex"),
+            AgentStatus::Working,
+            1,
+        ),
+        agent(
+            "ic:p2",
+            "ic",
+            "ic_t2",
+            "设计师",
+            Some("claude"),
+            None,
+            AgentStatus::Idle,
+            2,
+        ),
+        agent(
+            "other:p1",
+            "other",
+            "other_t1",
+            "should-not-show",
+            Some("claude"),
+            None,
+            AgentStatus::Blocked,
+            3,
+        ),
+        agent(
+            "ic:p3",
+            "ic",
+            "ic_t1",
+            "reviewer",
+            Some("codex"),
+            None,
+            AgentStatus::Blocked,
+            4,
+        ),
     ];
     finish(snap, "boot-68", "ic")
 }
@@ -194,9 +275,21 @@ fn fixture(config_toml: &str) -> Fixture {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
     // Roughly the live sidebar width so full labels fit.
     state.sidebar_width = 40;
-    let p13 = profile("13000000000000000000000000000000", "13电脑", "ai@192.168.0.13");
-    let p32 = profile("32000000000000000000000000000000", "32电脑", "admin@192.168.0.32");
-    let p68 = profile("68000000000000000000000000000000", "68电脑", "admin@192.168.0.68");
+    let p13 = profile(
+        "13000000000000000000000000000000",
+        "13电脑",
+        "ai@192.168.0.13",
+    );
+    let p32 = profile(
+        "32000000000000000000000000000000",
+        "32电脑",
+        "admin@192.168.0.32",
+    );
+    let p68 = profile(
+        "68000000000000000000000000000000",
+        "68电脑",
+        "admin@192.168.0.68",
+    );
     let ids = [p13.id.clone(), p32.id.clone(), p68.id.clone()].map(ClientEndpointId::Ssh);
     state.set_endpoint_catalog(&[p13, p32, p68]);
     for id in &ids {
@@ -209,7 +302,12 @@ fn fixture(config_toml: &str) -> Fixture {
     );
     state.set_endpoint_snapshot(
         &ids[1],
-        Box::new(remote_simple("boot-32", "w32", "3D Gen Studio", "gen-agent")),
+        Box::new(remote_simple(
+            "boot-32",
+            "w32",
+            "3D Gen Studio",
+            "gen-agent",
+        )),
     );
     state.set_endpoint_snapshot(&ids[2], Box::new(remote_68_snapshot()));
     // Real servers advertise agent-view projection; with no explicit view set
@@ -287,35 +385,86 @@ fn multi_machine_current_space_shows_only_focused_space_grouped_by_tab() {
     focus_endpoint(&mut state, &id_68, "boot-68");
     let (rows, panel) = render_panel(&mut state);
     let text = panel.join("\n");
-    eprintln!("=== full frame ===\n{}\n=== agents panel ===\n{text}\n===", rows.join("\n"));
+    eprintln!(
+        "=== full frame ===\n{}\n=== agents panel ===\n{text}\n===",
+        rows.join("\n")
+    );
 
     // Header shows the configured mode.
     assert!(panel[0].ends_with("current"), "mode label: {:?}", panel[0]);
     // Only 68电脑 · infinite-canvas2 agents.
-    for hidden in ["画布", "样式", "api", "gym-a", "gym-b", "thirteen-agent", "gen-agent", "should-not-show"] {
-        assert!(!text.contains(hidden), "{hidden} leaked into panel:\n{text}");
+    for hidden in [
+        "画布",
+        "样式",
+        "api",
+        "gym-a",
+        "gym-b",
+        "thirteen-agent",
+        "gen-agent",
+        "should-not-show",
+    ] {
+        assert!(
+            !text.contains(hidden),
+            "{hidden} leaked into panel:\n{text}"
+        );
     }
     // One group per tab, header is the full tab name (CJK intact).
     assert_eq!(text.matches("主线开发").count(), 1, "{text}");
     assert_eq!(text.matches("设计组").count(), 1, "{text}");
-    assert!(panel.iter().any(|row| row.starts_with("▼") && row.contains("主线开发 (2)")), "{text}");
-    assert!(panel.iter().any(|row| row.starts_with("▼") && row.contains("设计组 (1)")), "{text}");
+    assert!(
+        panel
+            .iter()
+            .any(|row| row.starts_with("▼") && row.contains("主线开发 (2)")),
+        "{text}"
+    );
+    assert!(
+        panel
+            .iter()
+            .any(|row| row.starts_with("▼") && row.contains("设计组 (1)")),
+        "{text}"
+    );
     // Compact rows: "name · Kind", no machine/space prefix.
-    assert!(text.contains("开发一号 · Codex"), "remote kind via display_agent:\n{text}");
+    assert!(
+        text.contains("开发一号 · Codex"),
+        "remote kind via display_agent:\n{text}"
+    );
     assert!(text.contains("reviewer · Codex"), "{text}");
     assert!(text.contains("设计师 · Claude"), "{text}");
-    for row in panel.iter().filter(|row| !row.starts_with('▼') && !row.starts_with('▶')).skip(1) {
+    for row in panel
+        .iter()
+        .filter(|row| !row.starts_with('▼') && !row.starts_with('▶'))
+        .skip(1)
+    {
         assert!(!row.contains("Local"), "row has machine prefix: {row}");
         assert!(!row.contains("68电脑"), "row has machine prefix: {row}");
-        assert!(!row.contains("infinite-canvas2"), "row has space prefix: {row}");
+        assert!(
+            !row.contains("infinite-canvas2"),
+            "row has space prefix: {row}"
+        );
     }
     // Agents of a tab sit directly under that tab's header.
-    let main = panel.iter().position(|row| row.contains("主线开发")).unwrap();
-    let design = panel.iter().position(|row| row.contains("设计组 (")).unwrap();
-    let dev = panel.iter().position(|row| row.contains("开发一号")).unwrap();
-    let reviewer = panel.iter().position(|row| row.contains("reviewer")).unwrap();
+    let main = panel
+        .iter()
+        .position(|row| row.contains("主线开发"))
+        .unwrap();
+    let design = panel
+        .iter()
+        .position(|row| row.contains("设计组 ("))
+        .unwrap();
+    let dev = panel
+        .iter()
+        .position(|row| row.contains("开发一号"))
+        .unwrap();
+    let reviewer = panel
+        .iter()
+        .position(|row| row.contains("reviewer"))
+        .unwrap();
     let designer = panel.iter().position(|row| row.contains("设计师")).unwrap();
-    let (first, second) = if main < design { (main, design) } else { (design, main) };
+    let (first, second) = if main < design {
+        (main, design)
+    } else {
+        (design, main)
+    };
     let in_group = |row: usize, header: usize| {
         row > header && (header == first && row < second || header == second && row > second)
     };
@@ -330,7 +479,10 @@ fn multi_machine_current_space_follows_focus_to_local_space() {
     let (_, panel) = render_panel(&mut state);
     let text = panel.join("\n");
     eprintln!("=== agents panel (Local · Style Feed Prototype) ===\n{text}\n===");
-    assert!(text.contains("画布 · Claude") && text.contains("样式 · Claude"), "{text}");
+    assert!(
+        text.contains("画布 · Claude") && text.contains("样式 · Claude"),
+        "{text}"
+    );
     assert!(text.contains("api · Codex"), "{text}");
     for hidden in ["gym-a", "gym-b", "开发一号", "reviewer", "thirteen-agent"] {
         assert!(!text.contains(hidden), "{hidden} leaked:\n{text}");
@@ -360,12 +512,19 @@ fn priority_mode_never_splits_a_tab_into_several_groups() {
     unique.dedup();
     assert_eq!(headers.len(), unique.len(), "duplicate groups:\n{text}");
     // Outside CurrentSpace the header carries the space so groups stay readable.
-    assert_eq!(text.matches("Style Feed Prototype · 设计组").count(), 1, "{text}");
+    assert_eq!(
+        text.matches("Style Feed Prototype · 设计组").count(),
+        1,
+        "{text}"
+    );
     let header = panel
         .iter()
         .position(|row| row.contains("Style Feed Prototype · 设计组"))
         .unwrap();
-    assert!(panel[header + 1].contains("样式") && panel[header + 2].contains("画布"), "{text}");
+    assert!(
+        panel[header + 1].contains("样式") && panel[header + 2].contains("画布"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -381,7 +540,10 @@ fn configured_sort_wins_over_stale_header_toggle_preference_at_startup() {
         state.config.agent_panel_sort,
         crate::config::AgentPanelSortConfig::CurrentSpace
     );
-    assert!(!state.agent_panel_sort_manual, "stale preference must be dropped");
+    assert!(
+        !state.agent_panel_sort_manual,
+        "stale preference must be dropped"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     for alias in ["current_space", "current_workspace"] {
@@ -425,8 +587,16 @@ fn clicking_tab_group_header_collapses_and_expands_it() {
     let (_, panel) = render_panel(&mut state);
     let text = panel.join("\n");
     eprintln!("=== agents panel (主线开发 collapsed) ===\n{text}\n===");
-    assert!(panel.iter().any(|row| row.starts_with('▶') && row.contains("主线开发 (2)")), "{text}");
-    assert!(!text.contains("开发一号") && !text.contains("reviewer"), "{text}");
+    assert!(
+        panel
+            .iter()
+            .any(|row| row.starts_with('▶') && row.contains("主线开发 (2)")),
+        "{text}"
+    );
+    assert!(
+        !text.contains("开发一号") && !text.contains("reviewer"),
+        "{text}"
+    );
     assert!(text.contains("设计师 · Claude"), "{text}");
 
     click(&mut state);
@@ -568,11 +738,11 @@ fn single_endpoint_dot_turns_working_after_idle_snapshot() {
     assert_eq!(status_dot(&mut state, "后端 API 重构"), idle_dot(&state));
     assert_eq!(status_dot(&mut state, "画布 · Claude"), idle_dot(&state));
 
-    deliver(&mut state, &ClientEndpointId::Local, set_status(
-        idle,
-        2,
-        &[("sfp:p2", AgentStatus::Working, 6)],
-    ));
+    deliver(
+        &mut state,
+        &ClientEndpointId::Local,
+        set_status(idle, 2, &[("sfp:p2", AgentStatus::Working, 6)]),
+    );
     assert_eq!(status_dot(&mut state, "api · Codex"), working_dot(&state));
     assert_eq!(status_dot(&mut state, "后端 API 重构"), working_dot(&state));
     // Untouched agents/groups keep their idle dot.
@@ -592,11 +762,11 @@ fn group_header_shows_highest_priority_status_of_its_tab() {
     assert_eq!(status_dot(&mut state, "样式 · Claude"), idle_dot(&state));
 
     // Blocked outranks working.
-    deliver(&mut state, &ClientEndpointId::Local, set_status(
-        one_working,
-        3,
-        &[("sfp:p3", AgentStatus::Blocked, 7)],
-    ));
+    deliver(
+        &mut state,
+        &ClientEndpointId::Local,
+        set_status(one_working, 3, &[("sfp:p3", AgentStatus::Blocked, 7)]),
+    );
     assert_eq!(status_dot(&mut state, "设计组"), blocked_dot(&state));
     assert_eq!(status_dot(&mut state, "画布 · Claude"), working_dot(&state));
     // Other tab is unaffected.
@@ -616,8 +786,15 @@ fn multi_machine_projection_dot_turns_working_after_idle_snapshot() {
 
     // A later snapshot (new revision) arrives without a fresh projection
     // message, exactly like a server with no explicit agent view.
-    deliver(&mut state, &id_68, set_status(idle, 2, &[("ic:p1", AgentStatus::Working, 6)]));
-    assert_eq!(status_dot(&mut state, "开发一号 · Codex"), working_dot(&state));
+    deliver(
+        &mut state,
+        &id_68,
+        set_status(idle, 2, &[("ic:p1", AgentStatus::Working, 6)]),
+    );
+    assert_eq!(
+        status_dot(&mut state, "开发一号 · Codex"),
+        working_dot(&state)
+    );
     assert_eq!(status_dot(&mut state, "主线开发"), working_dot(&state));
     assert_eq!(status_dot(&mut state, "reviewer · Codex"), idle_dot(&state));
     assert_eq!(status_dot(&mut state, "设计组"), idle_dot(&state));
@@ -631,11 +808,89 @@ fn multi_machine_local_space_dot_follows_local_snapshot_updates() {
     deliver(&mut state, &ClientEndpointId::Local, idle.clone());
     assert_eq!(status_dot(&mut state, "api · Codex"), idle_dot(&state));
 
-    deliver(&mut state, &ClientEndpointId::Local, set_status(
-        idle,
-        2,
-        &[("sfp:p2", AgentStatus::Working, 6)],
-    ));
+    deliver(
+        &mut state,
+        &ClientEndpointId::Local,
+        set_status(idle, 2, &[("sfp:p2", AgentStatus::Working, 6)]),
+    );
     assert_eq!(status_dot(&mut state, "api · Codex"), working_dot(&state));
     assert_eq!(status_dot(&mut state, "后端 API 重构"), working_dot(&state));
+}
+
+fn current_tab_view() -> crate::api::schema::AgentViewSetParams {
+    use crate::api::schema::{
+        AgentViewBuiltinField, AgentViewContext, AgentViewField, AgentViewFilter, AgentViewValue,
+    };
+    crate::api::schema::AgentViewSetParams {
+        source: "example.views".into(),
+        label: Some("current tab".into()),
+        filter: Some(AgentViewFilter::Eq {
+            field: AgentViewField::Builtin(AgentViewBuiltinField::TabId),
+            value: AgentViewValue::Context {
+                context: AgentViewContext::CurrentTabId,
+            },
+        }),
+        sort: Vec::new(),
+    }
+}
+
+/// Deliver an explicit agent-view projection and its snapshot for the same
+/// revision, in the order a server sends them (projection, then snapshot, then
+/// the matching pane surface).
+fn deliver_with_view(
+    state: &mut ClientShellState,
+    endpoint: &ClientEndpointId,
+    mut snap: ClientShellSnapshot,
+) {
+    let view = current_tab_view();
+    snap.agent_view_label = view.label.clone();
+    state.set_test_endpoint_agent_view_projection(
+        endpoint,
+        &snap.boot_id,
+        snap.revision,
+        Some(view),
+    );
+    deliver(state, endpoint, snap);
+}
+
+#[test]
+fn multi_machine_explicit_agent_view_projection_dot_turns_working() {
+    let Fixture { mut state, id_68 } = fixture(KAIFENG_LIKE_CONFIG);
+    focus_endpoint(&mut state, &id_68, "boot-68");
+    // The fixture already holds a revision-1 projection with no view (and the
+    // client ignores projections that do not advance the revision), so — like a
+    // server — every later projection/snapshot pair carries a new revision.
+    let idle = set_status(all_idle(remote_68_snapshot()), 2, &[]);
+    deliver_with_view(&mut state, &id_68, idle.clone());
+
+    let (_, panel) = render_panel(&mut state);
+    let text = panel.join("\n");
+    eprintln!("=== agents panel (explicit view) ===\n{text}\n===");
+    // The view is really in effect: its label replaces the sort label and its
+    // current-tab filter hides 设计师 (ic_t2), which the default
+    // current-space view shows.
+    assert!(panel[0].ends_with("current tab"), "{text}");
+    assert!(
+        text.contains("开发一号") && text.contains("reviewer"),
+        "{text}"
+    );
+    for hidden in ["设计师", "should-not-show", "画布", "thirteen-agent"] {
+        assert!(!text.contains(hidden), "{hidden} leaked:\n{text}");
+    }
+    assert_eq!(status_dot(&mut state, "开发一号"), idle_dot(&state));
+
+    deliver_with_view(
+        &mut state,
+        &id_68,
+        set_status(idle, 3, &[("ic:p1", AgentStatus::Working, 6)]),
+    );
+    let (_, panel) = render_panel(&mut state);
+    let text = panel.join("\n");
+    assert!(panel[0].ends_with("current tab"), "{text}");
+    assert!(
+        !text.contains("设计师"),
+        "view dropped after update:\n{text}"
+    );
+    assert_eq!(status_dot(&mut state, "开发一号"), working_dot(&state));
+    assert_eq!(status_dot(&mut state, "reviewer"), idle_dot(&state));
 }
