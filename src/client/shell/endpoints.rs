@@ -24,6 +24,29 @@ pub(crate) struct ClientShellEndpoint {
     pub(crate) methods: Option<HashSet<String>>,
 }
 
+#[cfg(test)]
+impl ClientShellEndpoint {
+    pub(super) fn test_new(
+        endpoint_id: ClientEndpointId,
+        label: String,
+        snapshot: Option<Box<ClientShellSnapshot>>,
+    ) -> Self {
+        Self {
+            endpoint_id,
+            label,
+            status: ClientEndpointStatus::Online,
+            snapshot,
+            snapshot_generation: Some(1),
+            agent_recency: HashMap::new(),
+            agent_presentation: Default::default(),
+            agent_view_projection: None,
+            pending_agent_view_projection: None,
+            agent_view_projection_supported: false,
+            methods: Some(HashSet::new()),
+        }
+    }
+}
+
 pub(super) struct MachineHit {
     pub(super) rect: Rect,
     pub(super) status_badge: Rect,

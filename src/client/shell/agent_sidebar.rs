@@ -219,7 +219,7 @@ fn render_agent_panel_with_tab_groups(
     }
 }
 
-fn render_tab_group_header(
+pub(super) fn render_tab_group_header(
     buffer: &mut Buffer,
     rect: Rect,
     header: &TabGroupHeader,
