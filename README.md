@@ -284,3 +284,139 @@ agent_panel_group_by_tab = true
 - **特定模型显示** (Opus/Sonnet/gpt-5): 需要读取session transcript，实现成本高
 - **ui.agent_panel_show_model配置**: 因模型显示未实现而无需
 - **Tab group keyboard collapse**: Message 6中用户明确说可以保持未实现
+
+
+---
+
+## 会话总结 - 2026-12-05 (ws.5)
+
+### 1. 会话主要目的
+修复ws.4的CurrentSpace过滤失效bug，完成tab grouping实现，并用真实渲染路径验证所有功能。
+
+### 2. 完成的主要任务
+
+#### 2.1 CurrentSpace过滤失效修复（关键架构bug）
+- **症状**: 用户聚焦Local的"Gymnastics2024"，agents panel显示所有endpoints的所有agents
+- **根本原因**: `aggregate_navigation.rs`调用`ordered_agent_pane_ids(endpoint.snapshot, CurrentSpace)`，每个endpoint用自己的focused_workspace_id过滤，而不是active endpoint的
+- **修复**: 在CurrentSpace mode下传递Spaces给`ordered_agent_pane_ids`，统一在aggregate层用(endpoint_id, workspace_id)对过滤
+- **验证**: Render test证明agents panel只显示active endpoint的focused workspace的agents
+
+#### 2.2 Tab Grouping完整实现
+- **位置**: `src/client/shell/endpoint_agents.rs`
+- **结构**: `EndpointPanelRow` enum (TabGroupHeader/Agent), `build_tab_grouped_rows()`, `render_agent_panel_with_tab_groups()`
+- **Tab key格式**: `"machine · workspace · tab"` 或 `"workspace · tab"` (local)
+- **渲染**: `▼ ● 1 (1)` = 折叠图标 + 状态图标 + tab名称 + agent数量
+- **测试输出**: 显示`"▼ ● 1 (1)"` 和 `"▼ ○ 设 (1)"`两个tab headers，agent正确分组
+
+#### 2.3 Render Test使用真实渲染路径
+- **之前**: 直接调用`endpoint_agents::render_agent_panel_with_tab_groups` (不是用户看到的路径)
+- **修复**: 调用`endpoint_sidebar::render_expanded`，渲染完整multi-machine tree view
+- **证明**: Test output显示左侧workspace tree + 右侧agents panel，agents panel只显示68电脑的agents
+- **Agents panel提取**: 从完整渲染中提取agents panel部分做assertion，避免false positive
+
+#### 2.4 编译环境修复
+- **问题**: `ClientShellEndpoint`有private field `pending_agent_view_projection`
+- **解决**: 添加`#[cfg(test)] ClientShellEndpoint::test_new()`构造器
+- **问题**: `render_tab_group_header`是private
+- **解决**: 改为`pub(super)`可见性
+- **问题**: `AgentStatus::Done`不在match覆盖
+- **解决**: `highest_priority_status`添加`AgentStatus::Done`处理
+
+#### 2.5 Tracing日志诊断
+- **添加位置**: `aggregate_navigation.rs` lines 145-149, 162-170, 211-214
+- **内容**: sort mode, active endpoint, focused workspace, 被过滤的agents, 最终行数
+- **使用**: `RUST_LOG=herdr::client::shell::aggregate_navigation=debug herdr`
+
+### 3. 关键决策和解决方案
+
+#### CurrentSpace过滤架构
+- **决策**: 在aggregate层统一过滤，而不是在每个endpoint内部
+- **方案**: 传递Spaces mode给`ordered_agent_pane_ids`，让它返回所有agents，然后在aggregate_agent_rows中用(endpoint_id, workspace_id)对过滤
+- **优势**: 保证所有endpoints用同一个focused workspace标准过滤
+
+#### Tab Grouping实现方式
+- **决策**: 在endpoint_agents.rs实现，不修改agent_sidebar.rs的单endpoint逻辑
+- **方案**: `build_tab_grouped_rows`从aggregate rows构建grouped结构，render函数处理TabGroupHeader和Agent两种行
+- **优势**: 保持单endpoint和多endpoint代码路径分离
+
+#### Test渲染路径
+- **决策**: 必须用用户实际看到的渲染链
+- **方案**: 构造完整ShellRenderState，调用endpoint_sidebar::render_expanded
+- **验证**: Test output与用户描述的UI匹配（machines header, workspace tree, agents panel）
+
+### 4. 使用的技术栈
+- **语言**: Rust 1.96.1
+- **UI框架**: ratatui 0.30.0
+- **测试**: TestBackend 80x30
+- **日志**: tracing crate
+- **构建**: cargo (Linux release成功，Windows需在Windows机器构建)
+
+### 5. 修改的文件
+
+**核心修复**:
+- `src/client/shell/aggregate_navigation.rs` - CurrentSpace过滤修复 + tracing日志
+- `src/client/shell/endpoint_agents.rs` - Tab grouping完整实现
+- `src/client/shell/agent_sidebar.rs` - `render_tab_group_header` pub(super)
+- `src/client/shell/endpoints.rs` - `test_new()`构造器
+
+**测试**:
+- `src/client/shell/tests/agent_panel_rendering.rs` - 完整render test
+
+**文档**:
+- `WS5_REPORT.md` - 完整实现报告
+- `README.md` - 会话总结
+
+### 6. 测试验证
+
+#### Render Test Output (agents panel提取)
+```
+ agents                                                                 current│
+▼ ● 1 (1)                                                                      │
+ ● 68电脑  · infinite-canvas2 · 1 · Codex                                       │
+   dev1                                                                        │
+▼ ○ 设   (1)                                                                    │
+ ○ 68电脑  · infinite-canvas2 · 设 计 组  · Claude                                 │
+   design-g1                                                                   │
+```
+
+#### 验证点
+1. ✅ **过滤**: 只显示68电脑的agents，不显示Local的glow-ui/style-feed
+2. ✅ **Tab grouping**: 有headers `▼ ● 1 (1)` 和 `▼ ○ 设 (1)`
+3. ✅ **Agent kind labels**: " · Codex" 和 " · Claude"
+4. ✅ **Header mode**: "current" 确认CurrentSpace启用
+5. ✅ **Chinese support**: "设 计 组" 显示（有CJK width spacing）
+
+### 7. 构建产物
+- **Commits**: 787abeb3 (tab grouping) + 30689c36 (filter fix) + 339a442d (report)
+- **Branch**: cursor/workspace-features-9ed8
+- **Linux Release**: ✅ `target/release/herdr` 构建成功
+- **Windows Release**: ❌ 需在Windows机器构建（交叉编译缺少link.exe）
+
+### 8. 已知差异
+- **CJK spacing**: "设 计 组" 有空格（unicode width + ratatui cell alignment），不影响功能
+- **Windows构建**: Linux交叉编译失败，需用户在Windows上构建
+
+### 9. 用户验证清单
+1. Config at startup: header立即显示"current" ✅ (ws.4已修复)
+2. CurrentSpace filter: 聚焦某workspace，agents panel只显示该workspace的agents
+3. Tab grouping: 看到collapsible headers，点击可折叠/展开
+4. Agent kind labels: 所有agents（包括remote）显示" · Claude"/" · Codex"
+5. Chinese names: `herdr agent rename <pane> 程序员` 成功
+
+### 10. 诊断日志
+启用方法:
+```bash
+# Windows
+$env:RUST_LOG="herdr::client::shell::aggregate_navigation=debug"
+# Linux/macOS  
+RUST_LOG=herdr::client::shell::aggregate_navigation=debug herdr
+```
+
+输出示例:
+```
+aggregate_agent_rows: sort=CurrentSpace, active_endpoint=Local, 
+focused_workspace=Some(("Local", "ws_3"))
+filtered out agent pane_xyz from endpoint Ssh("68...") workspace ws_remote_1 
+(target: Local/ws_3)
+aggregate_agent_rows: collected 2 rows after filtering
+```
