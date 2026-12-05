@@ -146,14 +146,19 @@ pub(super) fn group_rows_by_tab<T>(
     }
     let mut rows = Vec::new();
     for (info, items) in groups {
-        let summaries = items.iter().map(&summary_of).collect::<Vec<_>>();
-        let status = summaries
-            .iter()
-            .map(|summary| summary.status)
-            .reduce(highest_priority_status)
-            .unwrap_or(crate::api::schema::AgentStatus::Idle);
-        let background = summaries.iter().any(|summary| summary.background);
-        let stale = !summaries.is_empty() && summaries.iter().all(|summary| summary.stale);
+        // One pass, no allocation: fold status, background and staleness.
+        let mut status: Option<crate::api::schema::AgentStatus> = None;
+        let mut background = false;
+        let mut stale = !items.is_empty();
+        for summary in items.iter().map(&summary_of) {
+            status = Some(match status {
+                Some(current) => highest_priority_status(current, summary.status),
+                None => summary.status,
+            });
+            background |= summary.background;
+            stale &= summary.stale;
+        }
+        let status = status.unwrap_or(crate::api::schema::AgentStatus::Idle);
         let collapsed = collapsed_tab_groups.contains(&info.collapse_key);
         rows.push(TabGrouped::Header(TabGroupHeader {
             tab_group_key: info.collapse_key,

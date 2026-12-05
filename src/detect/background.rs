@@ -45,7 +45,7 @@ static CLAUDE_FOOTER_TASKS: LazyLock<Regex> = LazyLock::new(|| {
 /// Claude activity line emitted while waiting on background agents.
 static CLAUDE_BACKGROUND_AGENTS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^[ \t]*[\x{002A}\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}][ \t]+Waiting for ([0-9]+) background agents? to finish",
+        r"^[ \t]*[\x{002A}\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}][ \t]+Waiting for ([0-9]+) background agents? to finish[ \t]*$",
     )
     .expect("valid regex")
 });
@@ -209,17 +209,52 @@ fn codex_background_tasks(screen: &str) -> BackgroundObservation {
         return BackgroundObservation::Hidden;
     };
 
-    // Bottom-pane rows: a few directly above the composer (nearest first),
-    // then the footer below it.
-    let above = non_empty[composer_pos.saturating_sub(CODEX_STATUS_ROWS_ABOVE)..composer_pos]
+    // Bottom-pane rows directly above the composer, nearest first. Only the
+    // composer's own top border and known live bottom-pane rows may be
+    // crossed; any other row (a transcript entry, `─ Worked for …`, a second
+    // rule) is the latest turn boundary and ends the scan, so a status line
+    // left in older output is never read as current.
+    let mut tasks = None;
+    for (step, &index) in non_empty[..composer_pos]
         .iter()
-        .rev();
-    let below = non_empty[composer_pos + 1..].iter();
-    let tasks = above
-        .chain(below)
-        .find_map(|&index| codex_status_line(&lines, &non_empty, index))
-        .unwrap_or(Tasks::None);
+        .rev()
+        .take(CODEX_STATUS_ROWS_ABOVE + 1)
+        .enumerate()
+    {
+        let line = lines[index];
+        if step == 0 && is_horizontal_rule(line) {
+            continue;
+        }
+        if let Some(found) = codex_status_line(&lines, &non_empty, index) {
+            tasks = Some(found);
+            break;
+        }
+        if !is_codex_live_bottom_pane_row(line) {
+            break;
+        }
+    }
+    // Footer below the composer's bottom border (input lines above it are
+    // user-editable and never scanned).
+    if tasks.is_none() {
+        if let Some(border) = non_empty[composer_pos + 1..]
+            .iter()
+            .position(|&index| is_horizontal_rule(lines[index]))
+        {
+            tasks = non_empty[composer_pos + 1 + border + 1..]
+                .iter()
+                .find_map(|&index| codex_status_line(&lines, &non_empty, index));
+        }
+    }
+    let tasks = tasks.unwrap_or(Tasks::None);
     BackgroundObservation::Visible(tasks.into_option())
+}
+
+/// Rows Codex renders inside its live bottom pane between a background
+/// status line and the composer: a wrapped `/ps` control, the running-turn
+/// indicator, and queued follow-up messages.
+fn is_codex_live_bottom_pane_row(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("/ps") || trimmed.starts_with('↳') || line.contains("esc to interrupt")
 }
 
 fn codex_status_line(lines: &[&str], non_empty: &[usize], index: usize) -> Option<Tasks> {
@@ -373,6 +408,67 @@ mod tests {
         assert_eq!(codex(screen), Visible(Some(1)));
         let finished = "  3 background terminals running · /ps to view · /stop to close\n• Ran a\n• Ran b\n• Ran c\n• Ran d\n• Ran e\n› Ask Codex to do anything\n";
         assert_eq!(codex(finished), Visible(None));
+    }
+
+    #[test]
+    fn codex_status_line_behind_composer_border_and_live_rows_counts() {
+        let screen = "  2 background terminals running · /ps to view · /stop to close
+───────
+› Ask Codex to do anything
+───────
+  GPT-6.2-Sol medium
+";
+        assert_eq!(codex(screen), Visible(Some(2)));
+        let screen = "  2 background terminals running · /ps to view · /stop to close
+• Working (12s • esc to interrupt)
+  ↳ queued follow-up
+───────
+› Ask Codex to do anything
+";
+        assert_eq!(codex(screen), Visible(Some(2)));
+    }
+
+    #[test]
+    fn codex_old_status_directly_before_turn_boundary_is_ignored() {
+        // Finished turn: the old status line sits right above the completion
+        // separator, a summary, or another rule; none of them may be crossed.
+        for boundary in [
+            "─ Worked for 2m 03s ─────────────",
+            "• All tests passed.",
+            "───────",
+            "■ Conversation interrupted",
+        ] {
+            let screen = format!(
+                "  3 background terminals running · /ps to view · /stop to close
+{boundary}
+───────
+› Ask Codex to do anything
+───────
+  GPT-6.2-Sol medium
+"
+            );
+            assert_eq!(codex(&screen), Visible(None), "crossed {boundary:?}");
+        }
+    }
+
+    #[test]
+    fn codex_composer_input_is_never_scanned() {
+        let screen = "───────
+› note:
+  3 background terminals running · /ps to view
+───────
+  GPT-6.2-Sol medium
+";
+        assert_eq!(codex(screen), Visible(None));
+    }
+
+    #[test]
+    fn claude_waiting_line_must_end_after_the_phrase() {
+        let screen = claude_screen(
+            "✻ Waiting for 3 background agents to finish before we continue with the plan",
+            "⏵⏵ auto mode on (shift+tab to cycle)",
+        );
+        assert_eq!(claude(&screen), Visible(None));
     }
 
     #[test]

@@ -183,9 +183,32 @@ fn single_machine_state(with_background: bool) -> ClientShellState {
     let config: Config = toml::from_str(GROUPED_CURRENT_SPACE).unwrap();
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
     state.sidebar_width = 40;
-    state.set_snapshot(Box::new(local_snapshot(with_background)));
-    state.set_pane_surface(surface());
+    deliver(
+        &mut state,
+        &ClientEndpointId::Local,
+        local_snapshot(with_background),
+    );
     state
+}
+
+/// Deliver a snapshot the way a server does: the snapshot, then (for the
+/// active endpoint) a pane surface carrying the snapshot's boot id and
+/// projection revision. `compose()` only presents a matching pair.
+fn deliver(state: &mut ClientShellState, endpoint: &ClientEndpointId, snap: ClientShellSnapshot) {
+    let (boot, revision) = (snap.boot_id.clone(), snap.revision);
+    state.set_endpoint_snapshot(endpoint, Box::new(snap));
+    if state.endpoint_is_active(endpoint) {
+        let mut surface = surface();
+        surface.boot_id = boot;
+        surface.projection_revision = revision;
+        state.set_pane_surface(surface);
+    }
+}
+
+/// The same snapshot content as a newer revision, as a server would send it.
+fn revised(mut snap: ClientShellSnapshot, revision: u64) -> ClientShellSnapshot {
+    snap.revision = revision;
+    snap
 }
 
 fn multi_machine_state() -> (ClientShellState, ClientEndpointId) {
@@ -202,15 +225,30 @@ fn multi_machine_state() -> (ClientShellState, ClientEndpointId) {
     let remote_id = ClientEndpointId::Ssh(profile.id.clone());
     state.set_endpoint_catalog(&[profile]);
     state.set_endpoint_status(&remote_id, ClientEndpointStatus::Online);
-    state.set_snapshot(Box::new(local_snapshot(true)));
-    state.set_endpoint_snapshot(&remote_id, Box::new(remote_snapshot()));
+    deliver(&mut state, &ClientEndpointId::Local, local_snapshot(true));
+    deliver(&mut state, &remote_id, remote_snapshot());
     (state, remote_id)
 }
 
+/// Switch the active endpoint and present a surface paired with its snapshot.
 fn focus_endpoint(state: &mut ClientShellState, id: &ClientEndpointId, boot: &str) {
     assert!(state.activate_endpoint_projection(id));
+    let revision = state
+        .endpoints
+        .iter()
+        .find(|endpoint| &endpoint.endpoint_id == id)
+        .and_then(|endpoint| endpoint.snapshot.as_deref())
+        .map(|snapshot| {
+            assert_eq!(
+                snapshot.boot_id, boot,
+                "surface must pair with the snapshot"
+            );
+            snapshot.revision
+        })
+        .expect("endpoint snapshot");
     let mut surface = surface();
     surface.boot_id = boot.into();
+    surface.projection_revision = revision;
     state.set_pane_surface(surface);
 }
 
@@ -234,6 +272,19 @@ fn screen_rows(frame: &crate::client::frame_output::ComposedFrame) -> Vec<String
 fn render_panel(state: &mut ClientShellState) -> Vec<String> {
     let frame = state.compose(COLS, ROWS).expect("composed frame");
     let rows = screen_rows(&frame);
+    // Guard against the "shell unavailable" placeholder, which also draws the
+    // sidebar from the snapshot: only a presented snapshot/surface pair shows
+    // the pane surface content.
+    assert!(state.has_presented_surface(), "no presented pane surface");
+    assert!(
+        rows.iter().any(|row| row.contains("LIVE")),
+        "frame is not the presented snapshot/surface pair:
+{}",
+        rows.join(
+            "
+"
+        )
+    );
     let width = state.hits.agent_body.right() as usize;
     let start = rows
         .iter()
@@ -390,10 +441,10 @@ fn multi_machine_agent_view_projection_rows_show_marker() {
     // Real endpoints label the snapshot when a view is active.
     let mut local = local_snapshot(true);
     local.agent_view_label = Some("idle".into());
-    state.set_snapshot(Box::new(local));
+    deliver(&mut state, &ClientEndpointId::Local, revised(local, 2));
     let mut remote = remote_snapshot();
     remote.agent_view_label = Some("idle".into());
-    state.set_endpoint_snapshot(&remote_id, Box::new(remote));
+    deliver(&mut state, &remote_id, revised(remote, 2));
     let view = crate::api::schema::AgentViewSetParams {
         source: "example.views".into(),
         label: Some("idle".into()),
@@ -430,7 +481,7 @@ fn narrow_panel_clips_long_cjk_name_before_marker() {
     let mut state = single_machine_state(true);
     let mut snap = local_snapshot(true);
     snap.agents[2].name = Some("美术总监负责全部角色与场景的风格把控".into());
-    state.set_snapshot(Box::new(snap));
+    deliver(&mut state, &ClientEndpointId::Local, revised(snap, 2));
     state.sidebar_width = 24;
     let panel = render_panel(&mut state);
     let text = panel.join("\n");
@@ -448,8 +499,13 @@ fn narrow_panel_clips_long_cjk_name_before_marker() {
 /// Foreground of the first `⟳` cell on the frame row containing `needle`.
 fn marker_style(state: &mut ClientShellState, needle: &str) -> ratatui::style::Style {
     let frame = state.compose(COLS, ROWS).expect("composed frame");
+    assert!(state.has_presented_surface(), "no presented pane surface");
     let buffer = frame.to_ratatui_buffer().expect("frame buffer");
     let rows = screen_rows(&frame);
+    assert!(
+        rows.iter().any(|row| row.contains("LIVE")),
+        "placeholder frame"
+    );
     let y = rows
         .iter()
         .position(|row| row.contains(needle))
@@ -465,7 +521,7 @@ fn narrow_collapsed_group_header_keeps_marker_for_long_cjk_tab_name() {
     let mut state = single_machine_state(true);
     let mut snap = local_snapshot(true);
     snap.tabs[0].label = "美术部负责全部角色与场景风格把控".into();
-    state.set_snapshot(Box::new(snap));
+    deliver(&mut state, &ClientEndpointId::Local, revised(snap, 2));
     state
         .collapsed_tab_groups
         .insert("Style Feed Prototype · 美术部负责全部角色与场景风格把控".into());
@@ -519,11 +575,35 @@ fn marker_uses_calm_color_and_dims_with_offline_endpoint() {
 #[test]
 fn later_snapshot_without_background_removes_markers() {
     let mut state = single_machine_state(true);
-    assert!(render_panel(&mut state).join("\n").contains('⟳'));
-    let mut snap = local_snapshot(false);
-    snap.revision += 1;
-    state.set_snapshot(Box::new(snap));
-    let text = render_panel(&mut state).join("\n");
+    let before = render_panel(&mut state);
+    let text = before.join(
+        "
+",
+    );
+    assert!(
+        row_with(&before, "art2").ends_with("art2 · Codex ⟳1"),
+        "{text}"
+    );
+    assert!(
+        row_with(&before, "美术部 (").ends_with("美术部 (3) ⟳"),
+        "{text}"
+    );
+
+    // The next revision reports no background work: snapshot plus its surface.
+    deliver(
+        &mut state,
+        &ClientEndpointId::Local,
+        revised(local_snapshot(false), 2),
+    );
+    let after = render_panel(&mut state);
+    let text = after.join(
+        "
+",
+    );
     assert!(!text.contains('⟳'), "{text}");
-    assert!(row_with(&render_panel(&mut state), "美术部 (").ends_with("美术部 (3)"));
+    assert!(row_with(&after, "art2").ends_with("art2 · Codex"), "{text}");
+    assert!(
+        row_with(&after, "美术部 (").ends_with("美术部 (3)"),
+        "{text}"
+    );
 }

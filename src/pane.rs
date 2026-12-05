@@ -6868,16 +6868,7 @@ mod tests {
         let pane_id = PaneId::from_raw(7);
         let mut tracker = BackgroundTaskTracker::new(99);
         let rule = "─".repeat(40);
-        let screen = |footer: &str| {
-            format!(
-                "⏺ Done.
-{rule}
-❯ 
-{rule}
-  {footer}
-"
-            )
-        };
+        let screen = |footer: &str| format!("⏺ Done.\n{rule}\n❯\u{20}\n{rule}\n  {footer}\n");
         let two = screen("⏵⏵ auto mode on · 2 shells · ↓ to manage");
         let claude = Some(Agent::Claude);
 
@@ -6912,10 +6903,7 @@ mod tests {
         .await;
         assert!(rx.try_recv().is_err());
         // Hidden chrome (transcript viewer) keeps the last value.
-        let transcript = "⏺ Done.
-  Showing detailed transcript · ctrl+o to toggle
-"
-        .to_string();
+        let transcript = "⏺ Done.\n  Showing detailed transcript · ctrl+o to toggle\n".to_string();
         publish_background_tasks_observation(
             &tx,
             pane_id,
