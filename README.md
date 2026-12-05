@@ -193,3 +193,94 @@ agent_panel_group_by_tab = true
 - **基础版本**: v0.9.5 (2ecf19a9)
 - **提交**: cf2b5f19
 
+
+---
+
+## 会话总结 - 2026-12-05
+
+### 1. 会话主要目的
+修复herdr v0.9.5的workspace_colors bug，并添加中文agent名称支持和agent kind显示功能。
+
+### 2. 完成的主要任务
+
+#### 2.1 修复workspace_colors Bug (关键修复)
+- **问题**: workspace_colors配置完全不工作，因为代码传递workspace ID (w3, w4...) 而不是display label
+- **影响范围**: 5处UI渲染位置 (pane borders, tab bar, sidebar workspaces, agent rows, endpoint sidebar)
+- **修复**: 所有调用点改为使用workspace label，支持远程"machine · name"格式
+- **测试**: 新增5个单元测试覆盖本地名称、远程前缀、ID碰撞场景
+- **服务端vs客户端**: pane border coloring是服务端渲染(src/ui/panes.rs使用AppState)
+
+#### 2.2 中文Agent名称支持 (新功能)
+- **放宽验证**: valid_agent_name()从ASCII-only改为支持Unicode
+- **宽度感知**: 使用unicode_width crate，CJK字符计为2宽度
+- **限制**: 1-64字节，1-32显示宽度，拒绝首尾空格和控制字符
+- **已支持**: display_width()已在各处使用，无需修改truncation/padding逻辑
+- **测试**: agent_names_support_unicode_and_cjk测试中文和混合名称
+
+#### 2.3 Agent Kind显示 (新功能)
+- **数据源**: ClientShellAgent.agent字段（herdr已检测）
+- **显示格式**: " · Claude" / " · Codex" 等，显示在agent panel行首行名称后
+- **颜色**: 使用workspace color或palette.overlay1
+- **模型显示**: 具体模型(Opus/Sonnet/gpt-5)未实现，需读取session transcript，明确延后
+
+### 3. 关键决策和解决方案
+
+#### workspace_colors Bug
+- **决策**: 彻底修复而非workaround
+- **方案**: 追踪data flow，确保每个渲染点都从ClientShellWorkspace.label或Workspace.custom_name/cached_auto_label获取名称
+- **难点**: 需要修改函数签名传递machine参数以支持远程"machine · name"格式
+
+#### 中文名称
+- **决策**: 完全支持Unicode而非仅添加CJK
+- **方案**: 使用unicode_width::width()计算显示宽度，放宽validation但保持长度限制
+- **兼容性**: display_width已在全局使用，无需额外修改
+
+#### Agent Kind vs Model
+- **决策**: 优先实现agent kind，模型显示延后
+- **原因**: kind已在数据中，model需读取~/.claude/projects/.../session.jsonl
+- **用户需求**: 主要需求是区分Claude/Codex，具体模型次要
+
+### 4. 使用的技术栈
+- **语言**: Rust 1.96.1
+- **UI框架**: ratatui 0.30.0
+- **Terminal**: crossterm
+- **测试**: cargo-nextest
+- **构建**: GitHub Actions (windows-2022 runner, Zig 0.16.0)
+- **依赖**: unicode-width crate (已存在)
+
+### 5. 修改的文件
+核心修改:
+- `src/app/agents.rs` - valid_agent_name() Unicode支持
+- `src/client/shell/agent_sidebar.rs` - agent_kind字段和渲染
+- `src/client/shell/sidebar.rs` - workspace_color参数修改
+- `src/client/shell/tabs.rs` - tab bar workspace label查找
+- `src/client/shell/endpoint_sidebar.rs` - 远程workspace machine名称
+- `src/ui/panes.rs` - pane border workspace label (服务端)
+
+测试文件:
+- `src/client/shell/tests/workspace_colors.rs` - 新增5个测试
+- `src/client/shell/tests/workspace_features.rs` - 移除未使用import
+- `src/client/shell/tests/mod.rs` - 添加workspace_colors模块
+
+### 6. 构建产物
+- **Commit**: 584a9da7a303d83a4e9419c91444e934185e52e4
+- **Branch**: cursor/workspace-features-9ed8
+- **GitHub Release**: v0.9.5-ws.3 (prerelease)
+- **Windows Artifact**: herdr-windows-x86_64.zip (27.9 MB)
+  - SHA256: c4c12e6820bf835bffea0621d65732d3ff6c9410514dd72181a5e54b4e758c4a
+  - herdr.exe SHA256: 875d505259f7ac8f7380baa2ff8c8c3462704d3cadd712993302d392b6c074a9
+- **下载链接**: https://github.com/yinkaifeng01/herdr/releases/tag/v0.9.5-ws.3
+- **Actions Run**: https://github.com/yinkaifeng01/herdr/actions/runs/47480472464
+
+### 7. 验证结果
+- ✅ Release编译成功 (87秒)
+- ✅ Windows x86_64交叉编译成功 (~8分钟)
+- ✅ ConPTY运行时正确打包
+- ✅ agent_names_support_unicode_and_cjk测试通过
+- ✅ 代码无dead_code警告
+- ✅ GitHub prerelease发布成功
+
+### 8. 未完成项（明确延后）
+- **特定模型显示** (Opus/Sonnet/gpt-5): 需要读取session transcript，实现成本高
+- **ui.agent_panel_show_model配置**: 因模型显示未实现而无需
+- **Tab group keyboard collapse**: Message 6中用户明确说可以保持未实现
