@@ -437,6 +437,7 @@ pub(crate) fn render_sidebar(
         config,
         state.agent_scroll,
         hits,
+        state.collapsed_tab_groups,
     );
 
     hits.sidebar_toggle = Rect::new(

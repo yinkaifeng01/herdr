@@ -82,6 +82,7 @@ pub(super) fn render_agent_panel(
     config: &ClientShellConfig,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
+    collapsed_tab_groups: &std::collections::HashSet<String>,
 ) {
     if !render_agent_panel_header(
         buffer,
@@ -93,23 +94,163 @@ pub(super) fn render_agent_panel(
         return;
     }
 
-    let rows = agent_rows(snapshot, config, None);
-    render_agent_list(
-        buffer,
-        area,
-        &rows,
-        snapshot
-            .agent_view_label
-            .as_ref()
-            .map(|_| " no matching agents"),
-        config,
-        agent_scroll,
-        hits,
-        |row| row.rows.len(),
-        |buffer, rect, row, hits| {
-            hits.agents.push((rect, row.pane_id.clone()));
-            render_agent_row(buffer, rect, row, config);
+    // Use tab grouping if enabled, otherwise fall back to flat list
+    if config.agent_panel_group_by_tab && snapshot.agent_view_label.is_none() {
+        render_agent_panel_with_tab_groups(
+            buffer,
+            area,
+            snapshot,
+            config,
+            agent_scroll,
+            hits,
+            collapsed_tab_groups,
+        );
+    } else {
+        let rows = agent_rows(snapshot, config, None);
+        render_agent_list(
+            buffer,
+            area,
+            &rows,
+            snapshot
+                .agent_view_label
+                .as_ref()
+                .map(|_| " no matching agents"),
+            config,
+            agent_scroll,
+            hits,
+            |row| row.rows.len(),
+            |buffer, rect, row, hits| {
+                hits.agents.push((rect, row.pane_id.clone()));
+                render_agent_row(buffer, rect, row, config);
+            },
+        );
+    }
+}
+
+fn render_agent_panel_with_tab_groups(
+    buffer: &mut Buffer,
+    area: Rect,
+    snapshot: &ClientShellSnapshot,
+    config: &ClientShellConfig,
+    agent_scroll: &mut usize,
+    hits: &mut ShellHitMap,
+    collapsed_tab_groups: &std::collections::HashSet<String>,
+) {
+    let panel_rows = agent_panel_rows(snapshot, config, None, collapsed_tab_groups);
+    
+    if panel_rows.is_empty() {
+        return;
+    }
+
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(2),
+        area.width,
+        area.height.saturating_sub(2),
+    );
+
+    if body.height == 0 {
+        return;
+    }
+
+    // Calculate row heights
+    let row_heights: Vec<u16> = panel_rows
+        .iter()
+        .map(|row| match row {
+            AgentPanelRow::TabGroupHeader(_) => 1,
+            AgentPanelRow::Agent(agent_row) => agent_row.rows.len() as u16,
+        })
+        .collect();
+
+    let gaps: Vec<u16> = (0..panel_rows.len())
+        .map(|index| {
+            if index + 1 < panel_rows.len() {
+                config.agents.row_gap
+            } else {
+                0
+            }
+        })
+        .collect();
+
+    let metrics = super::scroll::list_scroll_metrics(&row_heights, &gaps, body.height, *agent_scroll);
+    hits.agent_max_scroll = metrics.max_offset_from_bottom;
+    hits.agent_scroll_metrics = Some(metrics);
+    *agent_scroll = metrics
+        .max_offset_from_bottom
+        .saturating_sub(metrics.offset_from_bottom);
+
+    let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
+    let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
+
+    let mut y = body.y;
+    for (index, row) in panel_rows.iter().enumerate().skip(*agent_scroll) {
+        let height = row_heights[index].min(body.height);
+        if y.saturating_add(height) > body.bottom() {
+            break;
+        }
+        let rect = Rect::new(body.x, y, content_width, height);
+
+        match row {
+            AgentPanelRow::TabGroupHeader(header) => {
+                hits.agents.push((rect, header.tab_group_key.clone()));
+                render_tab_group_header(buffer, rect, header, config);
+            }
+            AgentPanelRow::Agent(agent_row) => {
+                hits.agents.push((rect, agent_row.pane_id.clone()));
+                render_agent_row(buffer, rect, agent_row, config);
+            }
+        }
+
+        y = y
+            .saturating_add(height)
+            .saturating_add(if index + 1 < panel_rows.len() {
+                config.agents.row_gap
+            } else {
+                0
+            });
+    }
+
+    if show_scrollbar {
+        let track = Rect::new(body.right().saturating_sub(1), body.y, 1, body.height);
+        hits.agent_scrollbar = track;
+        super::scroll::render_list_scrollbar(buffer, track, metrics, &config.palette);
+    }
+}
+
+fn render_tab_group_header(
+    buffer: &mut Buffer,
+    rect: Rect,
+    header: &TabGroupHeader,
+    config: &ClientShellConfig,
+) {
+    if rect.width == 0 {
+        return;
+    }
+
+    let status_icon = status_icon(header.status, config.status_indicators);
+    let collapse_icon = if header.collapsed { "▶" } else { "▼" };
+    
+    let header_text = format!(
+        "{} {} {} ({})",
+        collapse_icon,
+        status_icon,
+        if !header.tab.is_empty() {
+            &header.tab
+        } else {
+            &header.workspace
         },
+        header.agent_count
+    );
+
+    put_text(
+        buffer,
+        rect.x,
+        rect.y,
+        rect.width,
+        &header_text,
+        Style::default()
+            .fg(config.palette.overlay1)
+            .add_modifier(Modifier::BOLD),
     );
 }
 
