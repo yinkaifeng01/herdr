@@ -143,10 +143,24 @@ pub(super) fn aggregate_agent_rows<'a>(
         None
     };
     
+    tracing::debug!(
+        "aggregate_agent_rows: sort={:?}, active_endpoint={:?}, focused_workspace={:?}",
+        sort,
+        active_endpoint_id,
+        focused_workspace.as_ref().map(|(ep, ws)| (format!("{:?}", ep), ws.as_str()))
+    );
+    
     let mut rows = cached_endpoint_snapshots(endpoints)
         .flat_map(|endpoint| {
             let focused_ws = focused_workspace.clone();
-            super::agent_sidebar::ordered_agent_pane_ids(endpoint.snapshot, sort)
+            // CRITICAL: Pass Spaces mode to ordered_agent_pane_ids to avoid per-endpoint filtering
+            // We do the multi-endpoint filtering here instead
+            let sort_mode = if sort == crate::config::AgentPanelSortConfig::CurrentSpace {
+                crate::config::AgentPanelSortConfig::Spaces // Use Spaces to get all agents, we filter below
+            } else {
+                sort
+            };
+            super::agent_sidebar::ordered_agent_pane_ids(endpoint.snapshot, sort_mode)
                 .into_iter()
                 .filter_map(move |pane_id| {
                     let agent = endpoint
@@ -159,6 +173,14 @@ pub(super) fn aggregate_agent_rows<'a>(
                     // Match by (endpoint_id, workspace_id) pair to avoid same-named workspaces on different machines
                     if let Some((target_endpoint, ref target_ws_id)) = focused_ws {
                         if endpoint.endpoint_id != target_endpoint || &agent.workspace_id != target_ws_id {
+                            tracing::trace!(
+                                "filtered out agent {:?} from endpoint {:?} workspace {:?} (target: {:?}/{:?})",
+                                agent.pane_id,
+                                endpoint.endpoint_id,
+                                agent.workspace_id,
+                                target_endpoint,
+                                target_ws_id
+                            );
                             return None;
                         }
                     }
@@ -175,6 +197,11 @@ pub(super) fn aggregate_agent_rows<'a>(
                 })
         })
         .collect::<Vec<_>>();
+    
+    tracing::debug!(
+        "aggregate_agent_rows: collected {} rows after filtering",
+        rows.len()
+    );
     sort_aggregate_rows(&mut rows, sort);
     rows
 }

@@ -170,6 +170,8 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
         Some(Box::new(local_snapshot)),
     ));
     
+    // Clone remote_snapshot for endpoint and keep one for rendering
+    let remote_snapshot_for_active = remote_snapshot.clone();
     state.endpoints.push(ClientShellEndpoint::test_new(
         ClientEndpointId::Ssh(remote_profile_id),
         "68电脑".into(),
@@ -184,19 +186,46 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
         let area = frame.area();
         let buffer = frame.buffer_mut();
         
-        // Render agent panel using the multi-endpoint aggregated path with tab grouping
+        // Use the ACTUAL multi-machine tree view render path
+        // This is what the user sees: endpoint_sidebar::render_expanded calls endpoint_agents::render_expanded
+        let machine_diag = super::machine_diagnostics::MachineDiagnostics::default();
+        let mut workspace_scroll = 0;
         let mut agent_scroll = state.agent_scroll;
+        let mut tab_scroll = 0;
+        let mut reveal_nav_ws = false;
+        let mut reveal_focused_ws = false;
+        let mut reveal_focused_tab = false;
+        let mut render_state = super::render::ShellRenderState {
+            machine_diagnostics: &machine_diag,
+            endpoints: &state.endpoints,
+            active_endpoint_id: &state.active_endpoint_id,
+            collapsed_endpoints: &Default::default(),
+            collapsed_groups: &Default::default(),
+            remote_collapsed_groups: &Default::default(),
+            collapsed_tab_groups: &Default::default(),
+            workspace_scroll: &mut workspace_scroll,
+            agent_scroll: &mut agent_scroll,
+            tab_scroll: &mut tab_scroll,
+            reveal_focused_workspace: &mut reveal_focused_ws,
+            reveal_focused_tab: &mut reveal_focused_tab,
+            sidebar_collapsed: false,
+            sidebar_section_split: 0.5,
+            tab_drag_insert_index: None,
+            selected_workspace_id: None,
+            reveal_navigation_workspace: &mut reveal_nav_ws,
+            dragged_workspace_id: None,
+            workspace_drop_indicator_row: None,
+        };
         let mut hits = ShellHitMap::default();
-        let collapsed_tab_groups = std::collections::HashSet::new();
-        super::endpoint_agents::render_agent_panel_with_tab_groups(
+        
+        // Render full expanded sidebar (machines tree + agents panel)
+        super::endpoint_sidebar::render_expanded(
             buffer,
             area,
-            &state.endpoints,
-            &state.active_endpoint_id,
+            Some(&remote_snapshot_for_active),
             &state.config,
-            &mut agent_scroll,
+            &mut render_state,
             &mut hits,
-            &collapsed_tab_groups,
         );
     }).unwrap();
     
@@ -214,22 +243,27 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
     
     let full_output = rendered_text.join("\n");
     
-    // Verify: should ONLY show agents from focused workspace "infinite-canvas2" (ws_remote)
-    // Should NOT show local workspace "Style Feed Prototype" agents
-    assert!(!full_output.contains("Style Feed Prototype"), 
-        "Should NOT show unfocused local workspace\nRendered:\n{}", full_output);
-    assert!(!full_output.contains("glow-ui"), 
-        "Should NOT show agents from unfocused workspace\nRendered:\n{}", full_output);
-    assert!(!full_output.contains("style-feed"), 
-        "Should NOT show agents from unfocused workspace\nRendered:\n{}", full_output);
+    // Extract agents panel section (right side, after the divider "│")
+    let agents_panel: Vec<&String> = rendered_text.iter()
+        .skip_while(|line| !line.contains(" agents"))
+        .take_while(|line| !line.contains("«")) // Until collapse toggle
+        .collect();
+    let agents_panel_text = agents_panel.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n");
     
-    // Should show remote workspace agents
-    assert!(full_output.contains("infinite-canvas2") || full_output.contains("68电脑"), 
-        "Should show focused remote workspace\nRendered:\n{}", full_output);
-    assert!(full_output.contains("dev1"), 
-        "Should show agent from focused workspace\nRendered:\n{}", full_output);
-    assert!(full_output.contains("design-g1"), 
-        "Should show agent from focused workspace\nRendered:\n{}", full_output);
+    eprintln!("\n=== AGENTS PANEL ONLY ===\n{}\n=== END ===", agents_panel_text);
+    
+    // Verify: agents panel should ONLY show agents from focused workspace "infinite-canvas2" (ws_remote)
+    // Should NOT show local workspace agents in the agents panel
+    assert!(!agents_panel_text.contains("glow-ui"), 
+        "Agents panel should NOT show agents from unfocused local workspace\nPanel:\n{}", agents_panel_text);
+    assert!(!agents_panel_text.contains("style-feed"), 
+        "Agents panel should NOT show agents from unfocused local workspace\nPanel:\n{}", agents_panel_text);
+    
+    // Should show remote workspace agents in agents panel
+    assert!(agents_panel_text.contains("dev1"), 
+        "Agents panel should show agent from focused workspace\nPanel:\n{}", agents_panel_text);
+    assert!(agents_panel_text.contains("design-g1"), 
+        "Agents panel should show agent from focused workspace\nPanel:\n{}", agents_panel_text);
     
     // Should show tab group headers with collapse icons
     assert!(full_output.contains("▼") || full_output.contains("▶"), 
