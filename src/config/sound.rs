@@ -250,15 +250,20 @@ done_path = "sounds/done.mp3"
         )
         .unwrap();
 
-        let config_root = config_path().parent().unwrap().to_path_buf();
-        assert_eq!(
-            config.ui.sound.path_for(crate::sound::Sound::Done),
-            Some(config_root.join("sounds/done.mp3"))
-        );
-        assert_eq!(
-            config.ui.sound.path_for(crate::sound::Sound::Request),
-            Some(config_root.join("sounds/all.mp3"))
-        );
+        // Resolve every path against one thread-local root: other test modules
+        // change XDG_CONFIG_HOME concurrently between the reads.
+        let root = std::env::temp_dir().join("herdr-sound-path-resolution");
+        crate::config::test_dirs::with_test_dirs(&root, &root, || {
+            let config_root = config_path().parent().unwrap().to_path_buf();
+            assert_eq!(
+                config.ui.sound.path_for(crate::sound::Sound::Done),
+                Some(config_root.join("sounds/done.mp3"))
+            );
+            assert_eq!(
+                config.ui.sound.path_for(crate::sound::Sound::Request),
+                Some(config_root.join("sounds/all.mp3"))
+            );
+        });
     }
 
     #[test]

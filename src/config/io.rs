@@ -32,8 +32,8 @@ pub fn config_dir() -> PathBuf {
     if let Some(root) = test_dirs::explicit_root(test_dirs::Kind::Config) {
         return root.join(app_dir_name());
     }
-    if let Some(dir) = env_path("XDG_CONFIG_HOME") {
-        return dir.join(app_dir_name());
+    if let Some(dir) = env_app_dir("XDG_CONFIG_HOME") {
+        return dir;
     }
     #[cfg(test)]
     return test_dirs::fallback_root()
@@ -48,8 +48,8 @@ pub fn state_dir() -> PathBuf {
     if let Some(root) = test_dirs::explicit_root(test_dirs::Kind::State) {
         return root.join(app_dir_name());
     }
-    if let Some(dir) = env_path("XDG_STATE_HOME") {
-        return dir.join(app_dir_name());
+    if let Some(dir) = env_app_dir("XDG_STATE_HOME") {
+        return dir;
     }
     #[cfg(test)]
     return test_dirs::fallback_root()
@@ -57,6 +57,18 @@ pub fn state_dir() -> PathBuf {
         .join(app_dir_name());
     #[cfg(not(test))]
     platform_state_dir()
+}
+
+/// `<env root>/<app dir>`. Test builds check the joined directory too: an
+/// acceptable root can still contain an app subdirectory that is a symlink or
+/// junction pointing outside the scratch area.
+fn env_app_dir(var: &str) -> Option<PathBuf> {
+    let dir = env_path(var)?.join(app_dir_name());
+    #[cfg(test)]
+    if !test_dirs::env_path_allowed(&dir) {
+        return None;
+    }
+    Some(dir)
 }
 
 /// A path taken from the environment. Production builds accept any value; test
@@ -147,7 +159,7 @@ pub(crate) mod test_dirs {
         env_path_allowed_within(path, &scratch_roots())
     }
 
-    fn scratch_roots() -> Vec<PathBuf> {
+    pub(super) fn scratch_roots() -> Vec<PathBuf> {
         let mut roots = vec![std::env::temp_dir()];
         if cfg!(unix) {
             roots.push(PathBuf::from("/tmp"));
@@ -395,7 +407,16 @@ pub fn config_path() -> PathBuf {
     if let Some(path) = env_path(CONFIG_PATH_ENV_VAR) {
         return path;
     }
-    config_dir().join("config.toml")
+    let path = config_dir().join("config.toml");
+    // The file itself may be a link out of an otherwise valid directory.
+    #[cfg(test)]
+    if !test_dirs::env_path_allowed(&path) {
+        return test_dirs::fallback_root()
+            .join("config")
+            .join(app_dir_name())
+            .join("config.toml");
+    }
+    path
 }
 
 pub fn config_diagnostic_summary(diagnostics: &[String]) -> Option<String> {
@@ -1011,6 +1032,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(scratch.parent().unwrap());
     }
 
+    /// Directory link without extra privileges: symlink on unix, junction on
+    /// Windows (`mklink /J` needs no developer mode).
+    fn make_dir_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+    }
+
+    /// Removing a junction/symlink removes the link, not its target.
+    fn remove_dir_link(link: &Path) {
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+    }
+
     /// A link inside the scratch root that resolves outside it (symlink on
     /// unix, junction on Windows) must be rejected, for the link itself and
     /// for not-yet-created paths below it.
@@ -1018,30 +1065,14 @@ mod tests {
     fn env_path_filter_rejects_links_that_resolve_outside_scratch_root() {
         let (scratch, outside) = scratch_and_outside("links");
         let link = scratch.join("escape");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        #[cfg(windows)]
-        {
-            let status = std::process::Command::new("cmd")
-                .args(["/D", "/C", "mklink", "/J"])
-                .arg(&link)
-                .arg(&outside)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "mklink /J failed");
-        }
+        make_dir_link(&link, &outside);
         let roots = [scratch.clone()];
         assert!(!test_dirs::env_path_allowed_within(&link, &roots));
         assert!(!test_dirs::env_path_allowed_within(
             &link.join("config").join("herdr"),
             &roots
         ));
-        // Removing a junction/symlink removes the link, not its target.
-        #[cfg(windows)]
-        std::fs::remove_dir(&link).unwrap();
-        #[cfg(unix)]
-        std::fs::remove_file(&link).unwrap();
+        remove_dir_link(&link);
         assert!(outside.is_dir());
         let _ = std::fs::remove_dir_all(scratch.parent().unwrap());
     }
@@ -1058,81 +1089,150 @@ mod tests {
         assert_eq!(test_dirs::fallback_root(), fallback, "stable per process");
     }
 
+    /// A unique, not-yet-created path that the validator rejects with the
+    /// scratch roots it actually uses (temp dir, plus `/tmp` on unix). Tries
+    /// `target/` under the crate directory (cwd of `cargo test`), then the crate
+    /// directory and its ancestors, then the temp dir's ancestors, so it also
+    /// works when the checkout itself lives under a scratch root.
+    fn outside_probe_path(tag: &str) -> PathBuf {
+        let roots = test_dirs::scratch_roots();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let unique = format!("herdr-outside-probe-{tag}-{}-{nanos}", std::process::id());
+        let cwd = std::env::current_dir().unwrap();
+        let temp = std::env::temp_dir();
+        let build_dir = cwd.join("target"); // git-ignored; preferred
+        std::iter::once(build_dir.as_path())
+            .chain(cwd.ancestors())
+            .chain(temp.ancestors())
+            .filter(|dir| dir.is_dir())
+            .map(|dir| dir.join(&unique))
+            .find(|candidate| {
+                !candidate.exists() && !test_dirs::env_path_allowed_within(candidate, &roots)
+            })
+            .expect("no directory outside the scratch roots is available for the probe")
+    }
+
     const RESOLUTION_PROBE_ENV: &str = "HERDR_TEST_RESOLUTION_PROBE";
 
-    /// Child half of `public_resolvers_ignore_inherited_outside_paths`. Runs
-    /// alone in its own process (`--exact`), so the environment it sees is
-    /// exactly what the parent set and nothing else mutates it.
+    /// Child half of the resolver probes. Runs alone in its own process
+    /// (`--exact`), so the environment it sees is exactly what the parent set
+    /// and nothing else mutates it.
+    ///
+    /// - `inside:<dir>`: outside XDG_CONFIG_HOME / HERDR_CONFIG_PATH are
+    ///   ignored, an inside XDG_STATE_HOME is honored;
+    /// - `escape`: both XDG roots are valid scratch dirs, but their app
+    ///   subdirectories are links out of the scratch area.
     #[test]
     fn resolution_probe_child() {
-        let Some(inside_state) = std::env::var_os(RESOLUTION_PROBE_ENV) else {
-            return; // not spawned by the parent test: nothing to check
+        let Some(mode) = std::env::var_os(RESOLUTION_PROBE_ENV) else {
+            return; // not spawned by a parent probe: nothing to check
         };
+        let mode = mode.to_string_lossy().into_owned();
         let fallback = test_dirs::fallback_root();
         let expected_config = fallback.join("config").join(app_dir_name());
-        assert_eq!(
-            config_dir(),
-            expected_config,
-            "outside XDG_CONFIG_HOME ignored"
-        );
-        assert_eq!(
-            state_dir(),
-            PathBuf::from(inside_state).join(app_dir_name()),
-            "XDG_STATE_HOME inside scratch honored"
-        );
+        let expected_state = match mode.strip_prefix("inside:") {
+            Some(inside_state) => PathBuf::from(inside_state).join(app_dir_name()),
+            None => {
+                assert_eq!(mode, "escape", "unknown probe mode");
+                fallback.join("state").join(app_dir_name())
+            }
+        };
+        assert_eq!(config_dir(), expected_config, "config dir ({mode})");
+        assert_eq!(state_dir(), expected_state, "state dir ({mode})");
         assert_eq!(
             config_path(),
             expected_config.join("config.toml"),
-            "outside HERDR_CONFIG_PATH ignored"
+            "config path ({mode})"
         );
-        println!("resolution probe ok");
+        println!("resolution probe ok: {mode}");
     }
 
-    /// Exact results of the public resolvers with inherited values, verified
-    /// in a controlled child process so no concurrently running test can
-    /// change the environment between setting and reading it.
-    #[test]
-    fn public_resolvers_ignore_inherited_outside_paths() {
-        if std::env::var_os(RESOLUTION_PROBE_ENV).is_some() {
-            return; // never recurse from inside the child
-        }
-        let (scratch, outside) = scratch_and_outside("probe");
-        // `outside` lives under the temp dir too, so use a path the filter
-        // must reject regardless: the crate directory (cwd of `cargo test`)
-        // when it is outside temp, else a parent-escaping path.
-        let cwd = std::env::current_dir().unwrap();
-        let outside_root = if cwd.starts_with(std::env::temp_dir()) {
-            scratch.join("..").join("outside")
-        } else {
-            cwd.join("target").join("herdr-never-created-probe")
-        };
-        let inside_state = scratch.join("state");
+    fn run_resolution_probe(mode: &str, configure: impl FnOnce(&mut std::process::Command)) {
         let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(exe)
+        let mut command = std::process::Command::new(exe);
+        command
             .args([
                 "config::io::tests::resolution_probe_child",
                 "--exact",
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(RESOLUTION_PROBE_ENV, &inside_state)
-            .env("XDG_CONFIG_HOME", &outside_root)
-            .env("XDG_STATE_HOME", &inside_state)
-            .env(CONFIG_PATH_ENV_VAR, outside_root.join("config.toml"))
-            .output()
-            .unwrap();
+            .env(RESOLUTION_PROBE_ENV, mode)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove(CONFIG_PATH_ENV_VAR);
+        configure(&mut command);
+        let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let mode_label = mode.split(':').next().unwrap_or(mode);
         assert!(
-            output.status.success() && stdout.contains("resolution probe ok"),
+            output.status.success()
+                && stdout.contains(&format!("resolution probe ok: {mode_label}")),
             "probe child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
+    }
+
+    /// Exact results of the public resolvers with inherited values outside the
+    /// scratch roots, verified in a controlled child process.
+    #[test]
+    fn public_resolvers_ignore_inherited_outside_paths() {
+        if std::env::var_os(RESOLUTION_PROBE_ENV).is_some() {
+            return; // never recurse from inside the child
+        }
+        let (scratch, _outside) = scratch_and_outside("probe");
+        let outside_root = outside_probe_path("resolvers");
+        assert!(!outside_root.exists());
+        let inside_state = scratch.join("state");
+        run_resolution_probe(&format!("inside:{}", inside_state.display()), |command| {
+            command
+                .env("XDG_CONFIG_HOME", &outside_root)
+                .env("XDG_STATE_HOME", &inside_state)
+                .env(CONFIG_PATH_ENV_VAR, outside_root.join("config.toml"));
+        });
         assert!(
             !outside_root.exists(),
             "probe must not create outside paths"
         );
-        let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(scratch.parent().unwrap());
+    }
+
+    /// Regression: the env roots themselves are valid scratch directories, but
+    /// the `<root>/<app dir>` subdirectory the resolvers would return is a
+    /// link (junction on Windows) pointing outside the scratch area. The
+    /// resolvers must check the joined app directory, not only the root.
+    #[test]
+    fn public_resolvers_reject_app_subdir_linked_outside_scratch() {
+        if std::env::var_os(RESOLUTION_PROBE_ENV).is_some() {
+            return;
+        }
+        let (scratch, _outside) = scratch_and_outside("app-link");
+        let target = outside_probe_path("app-link-target");
+        std::fs::create_dir_all(&target).unwrap();
+        let config_root = scratch.join("xdg-config");
+        let state_root = scratch.join("xdg-state");
+        for root in [&config_root, &state_root] {
+            std::fs::create_dir_all(root).unwrap();
+            make_dir_link(&root.join(app_dir_name()), &target);
+            // The scenario: root accepted, joined app dir escapes.
+            assert!(test_dirs::env_path_allowed(root), "{root:?}");
+            assert!(!test_dirs::env_path_allowed(&root.join(app_dir_name())));
+        }
+        run_resolution_probe("escape", |command| {
+            command
+                .env("XDG_CONFIG_HOME", &config_root)
+                .env("XDG_STATE_HOME", &state_root);
+        });
+        let written = std::fs::read_dir(&target).unwrap().count();
+        for root in [&config_root, &state_root] {
+            remove_dir_link(&root.join(app_dir_name()));
+        }
+        let _ = std::fs::remove_dir(&target);
+        let _ = std::fs::remove_dir_all(scratch.parent().unwrap());
+        assert_eq!(written, 0, "nothing may be written through the link");
     }
 
     #[test]

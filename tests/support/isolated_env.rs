@@ -158,16 +158,32 @@ static INSTALL_ISOLATED_ENV: extern "C" fn() = install_isolated_env;
 /// The environment a real child process receives, as printed by the platform
 /// shell's environment dump.
 fn child_environment() -> std::collections::HashMap<String, String> {
+    // `cmd /U` writes built-in command output as UTF-16LE when piped, so
+    // non-ASCII temp paths survive regardless of the active OEM/ANSI code
+    // page (plain `cmd /C set` would emit legacy code-page bytes).
     #[cfg(windows)]
     let output = std::process::Command::new("cmd")
-        .args(["/D", "/C", "set"])
+        .args(["/D", "/U", "/C", "set"])
         .output();
     #[cfg(not(windows))]
     let output = std::process::Command::new("env").output();
     let output = output.expect("spawn environment-dump child");
     assert!(output.status.success(), "environment-dump child failed");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
+    #[cfg(windows)]
+    let text = {
+        assert!(output.stdout.len() % 2 == 0, "cmd /U output is not UTF-16");
+        let units: Vec<u16> = output
+            .stdout
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units).expect("cmd /U output is valid UTF-16")
+    };
+    // Unix environment values are bytes; paths created by this module are
+    // valid UTF-8 whenever the temp dir is.
+    #[cfg(not(windows))]
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.lines()
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| {
             // Windows environment names are case-insensitive.
