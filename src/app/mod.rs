@@ -556,6 +556,12 @@ impl App {
             toast_config: config.ui.toast.clone(),
             keybinds: config.keybinds(),
             palette: theme_palette,
+            workspace_colors: config
+                .ui
+                .workspace_colors
+                .iter()
+                .map(|(k, v)| (k.clone(), crate::config::parse_color(v)))
+                .collect(),
             theme_name,
             theme_runtime,
             host_terminal_appearance: None,

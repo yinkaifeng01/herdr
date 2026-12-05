@@ -857,6 +857,8 @@ pub struct AppState {
     pub keybinds: Keybinds,
     /// UI color palette — all sidebar/UI colors centralized for theming.
     pub palette: Palette,
+    /// Per-workspace border colors.
+    pub workspace_colors: std::collections::BTreeMap<String, ratatui::style::Color>,
     /// Currently applied theme name (for settings UI).
     pub theme_name: String,
     /// Runtime theme configuration used to resolve manual and auto-switch palettes.
@@ -1096,6 +1098,7 @@ impl AppState {
             toast_config: ToastConfig::default(),
             keybinds: Keybinds::default(),
             palette: Palette::catppuccin(),
+            workspace_colors: std::collections::BTreeMap::new(),
             theme_name: "catppuccin".to_string(),
             theme_runtime: ThemeRuntimeConfig {
                 manual_name: "catppuccin".to_string(),

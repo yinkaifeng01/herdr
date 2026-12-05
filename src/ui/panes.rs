@@ -596,10 +596,13 @@ fn render_pane_borders(
         }
         let cell = &mut buf[(x, y)];
         cell.set_symbol(symbol);
+        
+        // Try to get workspace-specific color
+        let workspace_color = app.workspace_colors.get(&ws.id);
         let color = if focused {
-            app.palette.accent
+            workspace_color.copied().unwrap_or(app.palette.accent)
         } else {
-            app.palette.overlay0
+            workspace_color.copied().unwrap_or(app.palette.overlay0)
         };
         cell.set_style(Style::default().fg(color));
     }
@@ -763,10 +766,13 @@ fn render_pane_border_titles(
         if start_x >= end_x {
             continue;
         }
+        
+        // Try to get workspace-specific color
+        let workspace_color = app.workspace_colors.get(&ws.id);
         let color = if info.is_focused {
-            app.palette.accent
+            workspace_color.copied().unwrap_or(app.palette.accent)
         } else {
-            app.palette.overlay0
+            workspace_color.copied().unwrap_or(app.palette.overlay0)
         };
         let mut style = Style::default().fg(color);
         if info.is_focused {
