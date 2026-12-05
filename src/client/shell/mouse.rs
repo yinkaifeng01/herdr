@@ -2041,6 +2041,20 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return;
                 }
+                let tab_group = self
+                    .hits
+                    .agent_tab_groups
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, key)| key.clone());
+                if let Some(key) = tab_group {
+                    if !self.collapsed_tab_groups.remove(&key) {
+                        self.collapsed_tab_groups.insert(key);
+                    }
+                    self.persist_chrome_preferences(outcome);
+                    outcome.repaint = true;
+                    return;
+                }
                 if self.handle_endpoint_machine_click(point, outcome) {
                     return;
                 }

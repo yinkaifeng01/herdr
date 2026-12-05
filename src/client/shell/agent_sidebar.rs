@@ -21,17 +21,135 @@ pub(super) struct AgentRow {
 }
 
 pub(super) struct TabGroupHeader {
+    /// Stable collapse key persisted in client preferences.
     pub(super) tab_group_key: String,
+    /// Full text shown in the header (tab name, or "space · tab" outside
+    /// CurrentSpace mode).
+    pub(super) label: String,
+    pub(super) machine: Option<String>,
     pub(super) workspace: String,
-    pub(super) tab: String,
     pub(super) agent_count: usize,
     pub(super) status: crate::api::schema::AgentStatus,
     pub(super) collapsed: bool,
 }
 
-pub(super) enum AgentPanelRow {
-    TabGroupHeader(TabGroupHeader),
-    Agent(AgentRow),
+pub(super) enum TabGrouped<T> {
+    Header(TabGroupHeader),
+    Item(T),
+}
+
+pub(super) type AgentPanelRow = TabGrouped<AgentRow>;
+
+/// Where one agent belongs in the tab-grouped panel.
+pub(super) struct TabGroupInfo {
+    /// Identity of the tab (endpoint, workspace id, tab id). One group per tab.
+    identity: (String, String, String),
+    collapse_key: String,
+    label: String,
+    machine: Option<String>,
+    workspace: String,
+}
+
+/// `machine` is the endpoint label in the multi-machine view (None for the
+/// single-endpoint view). `endpoint_key` disambiguates identical ids across
+/// endpoints.
+pub(super) fn tab_group_info(
+    snapshot: &ClientShellSnapshot,
+    agent: &crate::protocol::ClientShellAgent,
+    machine: Option<&str>,
+    endpoint_key: &str,
+    sort: crate::config::AgentPanelSortConfig,
+) -> Option<TabGroupInfo> {
+    let workspace = snapshot
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.workspace_id == agent.workspace_id)?;
+    let tab_label = snapshot
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == agent.tab_id)
+        .map(|tab| tab.label.trim())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(workspace.label.as_str());
+    let collapse_key = match machine {
+        Some(machine) => format!("{machine} · {} · {tab_label}", workspace.label),
+        None => format!("{} · {tab_label}", workspace.label),
+    };
+    let label = if sort == crate::config::AgentPanelSortConfig::CurrentSpace {
+        tab_label.to_string()
+    } else {
+        let space = match machine {
+            Some(machine) if machine != "Local" => format!("{machine} · {}", workspace.label),
+            _ => workspace.label.clone(),
+        };
+        if tab_label == workspace.label {
+            space
+        } else {
+            format!("{space} · {tab_label}")
+        }
+    };
+    Some(TabGroupInfo {
+        identity: (
+            endpoint_key.to_string(),
+            agent.workspace_id.clone(),
+            agent.tab_id.clone(),
+        ),
+        collapse_key,
+        label,
+        machine: machine.map(str::to_string),
+        workspace: workspace.label.clone(),
+    })
+}
+
+/// Group already-ordered rows by tab. Each tab yields exactly one group, placed
+/// where its first agent appears in the incoming order; agents keep their
+/// relative order inside the group.
+pub(super) fn group_rows_by_tab<T>(
+    items: impl IntoIterator<Item = (TabGroupInfo, T)>,
+    status_of: impl Fn(&T) -> crate::api::schema::AgentStatus,
+    collapsed_tab_groups: &std::collections::HashSet<String>,
+) -> Vec<TabGrouped<T>> {
+    let mut groups: Vec<(TabGroupInfo, Vec<T>)> = Vec::new();
+    let mut index_by_identity: HashMap<(String, String, String), usize> = HashMap::new();
+    for (info, item) in items {
+        match index_by_identity.get(&info.identity) {
+            Some(&index) => groups[index].1.push(item),
+            None => {
+                index_by_identity.insert(info.identity.clone(), groups.len());
+                groups.push((info, vec![item]));
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for (info, items) in groups {
+        let status = items
+            .iter()
+            .map(&status_of)
+            .reduce(highest_priority_status)
+            .unwrap_or(crate::api::schema::AgentStatus::Idle);
+        let collapsed = collapsed_tab_groups.contains(&info.collapse_key);
+        rows.push(TabGrouped::Header(TabGroupHeader {
+            tab_group_key: info.collapse_key,
+            label: info.label,
+            machine: info.machine,
+            workspace: info.workspace,
+            agent_count: items.len(),
+            status,
+            collapsed,
+        }));
+        if !collapsed {
+            rows.extend(items.into_iter().map(TabGrouped::Item));
+        }
+    }
+    rows
+}
+
+/// Rows are compact ("name · Kind") whenever the panel groups by tab (the
+/// header already carries the space/tab context) or shows only the current
+/// space.
+pub(super) fn compact_agent_rows(config: &ClientShellConfig) -> bool {
+    config.agent_panel_group_by_tab
+        || config.agent_panel_sort == crate::config::AgentPanelSortConfig::CurrentSpace
 }
 
 pub(super) fn ordered_agent_pane_ids(
@@ -139,84 +257,54 @@ fn render_agent_panel_with_tab_groups(
     collapsed_tab_groups: &std::collections::HashSet<String>,
 ) {
     let panel_rows = agent_panel_rows(snapshot, config, None, collapsed_tab_groups);
-    
-    if panel_rows.is_empty() {
-        return;
-    }
-
-    let body = Rect::new(
-        area.x,
-        area.y.saturating_add(2),
-        area.width,
-        area.height.saturating_sub(2),
+    render_grouped_agent_list(
+        buffer,
+        area,
+        &panel_rows,
+        config,
+        agent_scroll,
+        hits,
+        |row| row.rows.len(),
+        |buffer, rect, row, hits| {
+            hits.agents.push((rect, row.pane_id.clone()));
+            render_agent_row(buffer, rect, row, config);
+        },
     );
+}
 
-    if body.height == 0 {
-        return;
-    }
-
-    // Calculate row heights
-    let row_heights: Vec<u16> = panel_rows
-        .iter()
-        .map(|row| match row {
-            AgentPanelRow::TabGroupHeader(_) => 1,
-            AgentPanelRow::Agent(agent_row) => agent_row.rows.len() as u16,
-        })
-        .collect();
-
-    let gaps: Vec<u16> = (0..panel_rows.len())
-        .map(|index| {
-            if index + 1 < panel_rows.len() {
-                config.agents.row_gap
-            } else {
-                0
-            }
-        })
-        .collect();
-
-    let metrics = super::scroll::list_scroll_metrics(&row_heights, &gaps, body.height, *agent_scroll);
-    hits.agent_max_scroll = metrics.max_offset_from_bottom;
-    hits.agent_scroll_metrics = Some(metrics);
-    *agent_scroll = metrics
-        .max_offset_from_bottom
-        .saturating_sub(metrics.offset_from_bottom);
-
-    let show_scrollbar = metrics.max_offset_from_bottom > 0 && body.width > 1;
-    let content_width = body.width.saturating_sub(u16::from(show_scrollbar));
-
-    let mut y = body.y;
-    for (index, row) in panel_rows.iter().enumerate().skip(*agent_scroll) {
-        let height = row_heights[index].min(body.height);
-        if y.saturating_add(height) > body.bottom() {
-            break;
-        }
-        let rect = Rect::new(body.x, y, content_width, height);
-
-        match row {
-            AgentPanelRow::TabGroupHeader(header) => {
-                hits.agents.push((rect, header.tab_group_key.clone()));
+/// Render a tab-grouped agent list through the shared scrolling list path.
+/// Header rows register a collapse hit target instead of an agent target.
+pub(super) fn render_grouped_agent_list<T>(
+    buffer: &mut Buffer,
+    area: Rect,
+    rows: &[TabGrouped<T>],
+    config: &ClientShellConfig,
+    agent_scroll: &mut usize,
+    hits: &mut ShellHitMap,
+    row_lines: impl Fn(&T) -> usize,
+    mut render_item: impl FnMut(&mut Buffer, Rect, &T, &mut ShellHitMap),
+) {
+    render_agent_list(
+        buffer,
+        area,
+        rows,
+        None,
+        config,
+        agent_scroll,
+        hits,
+        |row| match row {
+            TabGrouped::Header(_) => 1,
+            TabGrouped::Item(item) => row_lines(item),
+        },
+        |buffer, rect, row, hits| match row {
+            TabGrouped::Header(header) => {
+                hits.agent_tab_groups
+                    .push((rect, header.tab_group_key.clone()));
                 render_tab_group_header(buffer, rect, header, config);
             }
-            AgentPanelRow::Agent(agent_row) => {
-                hits.agents.push((rect, agent_row.pane_id.clone()));
-                render_agent_row(buffer, rect, agent_row, config);
-            }
-        }
-
-        y = y
-            .saturating_add(height)
-            .saturating_add(if index + 1 < panel_rows.len() {
-                config.agents.row_gap
-            } else {
-                0
-            });
-    }
-
-    if show_scrollbar {
-        let track = Rect::new(body.right().saturating_sub(1), body.y, 1, body.height);
-        hits.agent_scrollbar = track;
-        super::scroll::render_list_scrollbar(buffer, track, metrics, &config.palette);
-    }
+            TabGrouped::Item(item) => render_item(buffer, rect, item, hits),
+        },
+    );
 }
 
 pub(super) fn render_tab_group_header(
@@ -228,48 +316,32 @@ pub(super) fn render_tab_group_header(
     if rect.width == 0 {
         return;
     }
-
-    let status_icon = status_icon(header.status, config.status_indicators);
+    let palette = &config.palette;
     let collapse_icon = if header.collapsed { "▶" } else { "▼" };
-    let tab_name = if !header.tab.is_empty() {
-        &header.tab
-    } else {
-        &header.workspace
-    };
-    
-    // Build parts with display-width-aware sizing
-    let prefix = format!("{} {} ", collapse_icon, status_icon);
-    let suffix = format!(" ({})", header.agent_count);
-    let prefix_width = super::render::display_width(&prefix);
-    let suffix_width = super::render::display_width(&suffix);
-    
-    // Calculate available width for tab name using display width
-    let available_for_name = rect.width.saturating_sub(prefix_width as u16 + suffix_width as u16);
-    
-    // Truncate tab name to fit available width, respecting CJK character widths
-    let mut tab_name_display = String::new();
-    let mut width = 0;
-    for ch in tab_name.chars() {
-        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
-        if width + ch_width > available_for_name as usize {
-            break;
-        }
-        tab_name_display.push(ch);
-        width += ch_width;
-    }
-    
-    let header_text = format!("{}{}{}", prefix, tab_name_display, suffix);
-
-    put_text(
-        buffer,
-        rect.x,
-        rect.y,
-        rect.width,
-        &header_text,
-        Style::default()
-            .fg(config.palette.overlay1)
-            .add_modifier(Modifier::BOLD),
-    );
+    let label_fg = config
+        .workspace_color(header.machine.as_deref(), &header.workspace)
+        .unwrap_or(palette.overlay1);
+    let line = Line::from(vec![
+        ratatui::text::Span::styled(
+            format!("{collapse_icon} "),
+            Style::default().fg(palette.overlay0),
+        ),
+        ratatui::text::Span::styled(
+            format!("{} ", status_icon(header.status, config.status_indicators)),
+            Style::default().fg(status_color(header.status, palette)),
+        ),
+        ratatui::text::Span::styled(
+            header.label.clone(),
+            Style::default().fg(label_fg).add_modifier(Modifier::BOLD),
+        ),
+        ratatui::text::Span::styled(
+            format!(" ({})", header.agent_count),
+            Style::default().fg(palette.overlay0),
+        ),
+    ]);
+    // Paragraph lays out by display width, so wide (CJK) characters are kept
+    // whole and the label is clipped at the cell boundary, never mid-glyph.
+    Paragraph::new(line).render(Rect::new(rect.x, rect.y, rect.width, 1), buffer);
 }
 
 pub(super) fn render_agent_panel_header(
@@ -440,88 +512,21 @@ pub(super) fn agent_panel_rows(
     if !config.agent_panel_group_by_tab {
         return agent_rows(snapshot, config, machine)
             .into_iter()
-            .map(AgentPanelRow::Agent)
+            .map(TabGrouped::Item)
             .collect();
     }
-
-    let pane_ids = ordered_agent_pane_ids(snapshot, config.agent_panel_sort);
-    let mut rows = Vec::new();
-    let mut current_tab_key: Option<String> = None;
-    let mut tab_agents: Vec<AgentRow> = Vec::new();
-    let mut tab_workspace = String::new();
-    let mut tab_label = String::new();
-    let mut tab_status = crate::api::schema::AgentStatus::Idle;
-
-    // In tab grouping + CurrentSpace mode, omit redundant machine/workspace/tab prefixes from rows
-    let omit_prefix = config.agent_panel_sort == crate::config::AgentPanelSortConfig::CurrentSpace;
-    
-    for pane_id in pane_ids {
-        let Some(agent_data) = snapshot.agents.iter().find(|a| a.pane_id == pane_id) else {
-            continue;
-        };
-        let Some(workspace) = snapshot.workspaces.iter().find(|w| w.workspace_id == agent_data.workspace_id) else {
-            continue;
-        };
-        let tab = snapshot.tabs.iter().find(|t| t.tab_id == agent_data.tab_id);
-        
-        let tab_count = snapshot.tabs.iter().filter(|t| t.workspace_id == agent_data.workspace_id).count();
-        let tab_name = tab.filter(|t| tab_count > 1 || t.custom_label).map(|t| t.label.as_str()).unwrap_or("");
-        
-        let tab_key = format!(
-            "{}{}{}",
-            machine.map(|m| format!("{} · ", m)).unwrap_or_default(),
-            workspace.label,
-            if !tab_name.is_empty() { format!(" · {}", tab_name) } else { String::new() }
-        );
-
-        if current_tab_key.as_ref() != Some(&tab_key) {
-            if let Some(key) = current_tab_key.take() {
-                let collapsed = collapsed_tab_groups.contains(&key);
-                rows.push(AgentPanelRow::TabGroupHeader(TabGroupHeader {
-                    tab_group_key: key.clone(),
-                    workspace: tab_workspace.clone(),
-                    tab: tab_label.clone(),
-                    agent_count: tab_agents.len(),
-                    status: tab_status,
-                    collapsed,
-                }));
-                if !collapsed {
-                    rows.extend(tab_agents.drain(..).map(AgentPanelRow::Agent));
-                } else {
-                    tab_agents.clear();
-                }
-            }
-            current_tab_key = Some(tab_key.clone());
-            tab_workspace = workspace.label.clone();
-            tab_label = tab_name.to_string();
-            tab_status = agent_data.agent_status;
-        }
-
-        if let Some(row) = agent_row_with_context(snapshot, &pane_id, config, machine, omit_prefix) {
-            tab_status = highest_priority_status(tab_status, row.status);
-            tab_agents.push(row);
-        }
-    }
-
-    if let Some(key) = current_tab_key {
-        let collapsed = collapsed_tab_groups.contains(&key);
-        rows.push(AgentPanelRow::TabGroupHeader(TabGroupHeader {
-            tab_group_key: key,
-            workspace: tab_workspace,
-            tab: tab_label,
-            agent_count: tab_agents.len(),
-            status: tab_status,
-            collapsed,
-        }));
-        if !collapsed {
-            rows.extend(tab_agents.into_iter().map(AgentPanelRow::Agent));
-        }
-    }
-
-    rows
+    let items = ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
+        .into_iter()
+        .filter_map(|pane_id| {
+            let agent = snapshot.agents.iter().find(|agent| agent.pane_id == pane_id)?;
+            let info = tab_group_info(snapshot, agent, machine, "", config.agent_panel_sort)?;
+            let row = agent_row_with_context(snapshot, &pane_id, config, machine, true)?;
+            Some((info, row))
+        });
+    group_rows_by_tab(items, |row| row.status, collapsed_tab_groups)
 }
 
-fn highest_priority_status(
+pub(super) fn highest_priority_status(
     a: crate::api::schema::AgentStatus,
     b: crate::api::schema::AgentStatus,
 ) -> crate::api::schema::AgentStatus {
@@ -536,7 +541,7 @@ pub(super) fn agent_row(
     config: &ClientShellConfig,
     machine: Option<&str>,
 ) -> Option<AgentRow> {
-    agent_row_with_context(snapshot, pane_id, config, machine, false)
+    agent_row_with_context(snapshot, pane_id, config, machine, compact_agent_rows(config))
 }
 
 pub(super) fn agent_row_with_context(
@@ -588,7 +593,18 @@ pub(super) fn agent_row_with_context(
         .as_deref()
         .and_then(crate::detect::parse_agent_label);
     
-    // In tab grouping + CurrentSpace mode, construct simplified rows: just "state_icon agent" on one line
+    // Compact rows show the agent's own name (supports CJK), then " · Kind"
+    // is appended at render time. Prefer the user-given name over the
+    // detected agent so "名字 · Claude" reads naturally.
+    let compact_name = agent
+        .name
+        .as_deref()
+        .or(agent.display_agent.as_deref())
+        .or(agent.title.as_deref())
+        .or(agent.agent.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("unnamed");
     let rows = if omit_context_prefix {
         // Single row: state_icon + agent_name, no machine/workspace/tab
         vec![vec![
@@ -598,7 +614,7 @@ pub(super) fn agent_row_with_context(
             },
             crate::ui::ResolvedToken {
                 kind: crate::ui::ResolvedTokenKind::Agent(
-                    agent_label.unwrap_or("unnamed").to_string()
+                    compact_name.to_string()
                 ),
                 style: Default::default(),
             },
@@ -627,19 +643,33 @@ pub(super) fn agent_row_with_context(
         pane_id: agent.pane_id.clone(),
         workspace_label: workspace.label.clone(),
         machine: machine.map(String::from),
-        agent_kind: canonical_agent.map(|agent| {
-            let label = crate::detect::agent_label(agent);
-            // Capitalize first letter for display
-            let mut chars = label.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-            }
-        }),
+        agent_kind: omit_context_prefix
+            .then(|| compact_agent_kind(agent, compact_name))
+            .flatten(),
         status: agent.agent_status,
         focused: agent.focused,
         rows,
     })
+}
+
+/// "Claude" / "Codex" / ... for the compact row suffix. Remote snapshots may
+/// only carry the agent in `display_agent`, so fall back to it. Returns None
+/// when the kind is unknown or would just repeat the name.
+fn compact_agent_kind(
+    agent: &crate::protocol::ClientShellAgent,
+    name: &str,
+) -> Option<String> {
+    let kind = [agent.agent.as_deref(), agent.display_agent.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(crate::detect::parse_agent_label)?;
+    let label = crate::detect::agent_label(kind);
+    if label.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let mut chars = label.chars();
+    let first = chars.next()?;
+    Some(first.to_uppercase().chain(chars).collect())
 }
 
 pub(super) fn render_agent_row(
@@ -716,11 +746,8 @@ pub(super) fn render_agent_row(
 }
 
 fn put_text(buffer: &mut Buffer, x: u16, y: u16, width: u16, text: &str, style: Style) {
-    for (offset, character) in text.chars().take(width as usize).enumerate() {
-        if let Some(cell) = buffer.cell_mut((x + offset as u16, y)) {
-            cell.set_char(character).set_style(style);
-        }
-    }
+    // Width-aware: wide (CJK) characters occupy two cells.
+    super::render::put_text(buffer, x, y, width, text, style);
 }
 
 fn display_width(text: &str) -> usize {

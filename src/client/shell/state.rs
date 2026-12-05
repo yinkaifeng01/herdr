@@ -97,6 +97,8 @@ pub(super) struct ShellHitMap {
     pub(super) pane_splits: Vec<PaneSplitHit>,
     pub(super) agents: Vec<(Rect, String)>,
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
+    /// Agent panel tab-group headers: (rect, collapse key). Clicking toggles collapse.
+    pub(super) agent_tab_groups: Vec<(Rect, String)>,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -1021,10 +1023,15 @@ impl ClientShellState {
             .unwrap_or(0.5);
         // Don't override config with saved preference if config was explicitly set
         // Only apply preference if config is still default
-        if let Some(sort) = preferences.agent_panel_sort {
-            if config.agent_panel_sort == crate::config::AgentPanelSortConfig::Spaces {
-                config.agent_panel_sort = sort;
-            }
+        // A non-default `ui.agent_panel_sort` in config wins at startup; a
+        // stale header-toggle preference must not silently override it (and
+        // is dropped on the next preference write).
+        let config_sort_explicit =
+            config.agent_panel_sort != crate::config::AgentPanelSortConfig::Spaces;
+        let agent_panel_sort_manual =
+            !config_sort_explicit && preferences.agent_panel_sort.is_some();
+        if let Some(sort) = preferences.agent_panel_sort.filter(|_| agent_panel_sort_manual) {
+            config.agent_panel_sort = sort;
         }
         let mut remote_collapsed_groups = HashMap::<ClientEndpointId, HashSet<String>>::new();
         for saved in preferences.remote_collapsed_groups {
@@ -1056,7 +1063,7 @@ impl ClientShellState {
             sidebar_width_manual: preferences.sidebar_width.is_some(),
             sidebar_section_split,
             sidebar_section_split_manual: preferences.sidebar_section_split.is_some(),
-            agent_panel_sort_manual: preferences.agent_panel_sort.is_some(),
+            agent_panel_sort_manual,
             last_sidebar_divider_click: None,
             chrome_drag: None,
             workspace_press: None,

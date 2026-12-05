@@ -125,42 +125,26 @@ pub(super) fn aggregate_agent_rows<'a>(
                 });
                 return rows;
             }
+        } else {
+            // No explicit agent view: the configured panel sort still applies.
+            // Endpoints that support agent-view projection (every real server)
+            // take this branch, so the CurrentSpace filter must live here too.
+            retain_current_space(&mut rows, endpoints, active_index, sort);
         }
         sort_aggregate_rows(&mut rows, sort);
         return rows;
     }
 
-    // For CurrentSpace mode, filter to active endpoint's focused workspace
-    // Use (endpoint_id, workspace_id) pair to avoid matching same-named workspaces on different machines
-    let focused_workspace: Option<(&ClientEndpointId, String)> = if sort == crate::config::AgentPanelSortConfig::CurrentSpace {
-        active_index.and_then(|index| {
-            let endpoint_id = &endpoints[index].endpoint_id;
-            endpoints[index].snapshot.as_deref().and_then(|snapshot| {
-                snapshot.focused_workspace_id.as_ref().map(|ws_id| (endpoint_id, ws_id.clone()))
-            })
-        })
+    // CurrentSpace filtering is done across endpoints below, so ask each
+    // endpoint for its full (unfiltered) order.
+    let per_endpoint_sort = if sort == crate::config::AgentPanelSortConfig::CurrentSpace {
+        crate::config::AgentPanelSortConfig::Spaces
     } else {
-        None
+        sort
     };
-    
-    tracing::debug!(
-        "aggregate_agent_rows: sort={:?}, active_endpoint={:?}, focused_workspace={:?}",
-        sort,
-        active_endpoint_id,
-        focused_workspace.as_ref().map(|(ep, ws)| (format!("{:?}", ep), ws.as_str()))
-    );
-    
     let mut rows = cached_endpoint_snapshots(endpoints)
         .flat_map(|endpoint| {
-            let focused_ws = focused_workspace.clone();
-            // CRITICAL: Pass Spaces mode to ordered_agent_pane_ids to avoid per-endpoint filtering
-            // We do the multi-endpoint filtering here instead
-            let sort_mode = if sort == crate::config::AgentPanelSortConfig::CurrentSpace {
-                crate::config::AgentPanelSortConfig::Spaces // Use Spaces to get all agents, we filter below
-            } else {
-                sort
-            };
-            super::agent_sidebar::ordered_agent_pane_ids(endpoint.snapshot, sort_mode)
+            super::agent_sidebar::ordered_agent_pane_ids(endpoint.snapshot, per_endpoint_sort)
                 .into_iter()
                 .filter_map(move |pane_id| {
                     let agent = endpoint
@@ -168,23 +152,6 @@ pub(super) fn aggregate_agent_rows<'a>(
                         .agents
                         .iter()
                         .find(|agent| agent.pane_id == pane_id)?;
-                    
-                    // In CurrentSpace mode, only show agents from active endpoint's focused workspace
-                    // Match by (endpoint_id, workspace_id) pair to avoid same-named workspaces on different machines
-                    if let Some((target_endpoint, ref target_ws_id)) = focused_ws {
-                        if endpoint.endpoint_id != target_endpoint || &agent.workspace_id != target_ws_id {
-                            tracing::trace!(
-                                "filtered out agent {:?} from endpoint {:?} workspace {:?} (target: {:?}/{:?})",
-                                agent.pane_id,
-                                endpoint.endpoint_id,
-                                agent.workspace_id,
-                                target_endpoint,
-                                target_ws_id
-                            );
-                            return None;
-                        }
-                    }
-                    
                     Some(AggregateAgentRow {
                         recency: endpoint
                             .agent_recency
@@ -197,13 +164,37 @@ pub(super) fn aggregate_agent_rows<'a>(
                 })
         })
         .collect::<Vec<_>>();
-    
-    tracing::debug!(
-        "aggregate_agent_rows: collected {} rows after filtering",
-        rows.len()
-    );
+    retain_current_space(&mut rows, endpoints, active_index, sort);
     sort_aggregate_rows(&mut rows, sort);
     rows
+}
+
+/// Keep only agents in the active endpoint's focused workspace when the panel
+/// is in CurrentSpace mode. Matches on (endpoint, workspace_id) so a same-named
+/// workspace on another machine never leaks in.
+fn retain_current_space(
+    rows: &mut Vec<AggregateAgentRow<'_>>,
+    endpoints: &[ClientShellEndpoint],
+    active_index: Option<usize>,
+    sort: crate::config::AgentPanelSortConfig,
+) {
+    if sort != crate::config::AgentPanelSortConfig::CurrentSpace {
+        return;
+    }
+    let target = active_index.and_then(|index| {
+        let endpoint = &endpoints[index];
+        endpoint
+            .snapshot
+            .as_deref()
+            .and_then(|snapshot| snapshot.focused_workspace_id.clone())
+            .map(|workspace_id| (endpoint.endpoint_id.clone(), workspace_id))
+    });
+    match target {
+        Some((endpoint_id, workspace_id)) => rows.retain(|row| {
+            *row.endpoint.endpoint_id == endpoint_id && row.agent.workspace_id == workspace_id
+        }),
+        None => rows.clear(),
+    }
 }
 
 fn sort_aggregate_rows(

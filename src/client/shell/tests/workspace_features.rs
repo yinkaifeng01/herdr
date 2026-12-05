@@ -131,7 +131,7 @@ fn agent_panel_rows_groups_by_tab() {
     let rows = agent_sidebar::agent_panel_rows(&snapshot, &config, None, &collapsed);
     
     // Should have tab group headers
-    let header_count = rows.iter().filter(|r| matches!(r, agent_sidebar::AgentPanelRow::TabGroupHeader(_))).count();
+    let header_count = rows.iter().filter(|r| matches!(r, agent_sidebar::TabGrouped::Header(_))).count();
     assert!(header_count > 0);
 }
 
@@ -145,15 +145,15 @@ fn agent_panel_rows_respects_collapse_state() {
     let rows_expanded = agent_sidebar::agent_panel_rows(&snapshot, &config, None, &collapsed_empty);
     
     // Check that we have both headers and agents
-    let agent_count_expanded = rows_expanded.iter().filter(|r| matches!(r, agent_sidebar::AgentPanelRow::Agent(_))).count();
-    let header_count = rows_expanded.iter().filter(|r| matches!(r, agent_sidebar::AgentPanelRow::TabGroupHeader(_))).count();
+    let agent_count_expanded = rows_expanded.iter().filter(|r| matches!(r, agent_sidebar::TabGrouped::Item(_))).count();
+    let header_count = rows_expanded.iter().filter(|r| matches!(r, agent_sidebar::TabGrouped::Header(_))).count();
     
     assert_eq!(agent_count_expanded, 3, "Should have 3 agents total");
     assert!(header_count >= 1, "Should have at least 1 tab group header");
     
     // Extract the actual tab group key from the first header to use in collapse test
     let first_header_key = rows_expanded.iter().find_map(|r| {
-        if let agent_sidebar::AgentPanelRow::TabGroupHeader(h) = r {
+        if let agent_sidebar::TabGrouped::Header(h) = r {
             Some(h.tab_group_key.clone())
         } else {
             None
@@ -165,7 +165,7 @@ fn agent_panel_rows_respects_collapse_state() {
     collapsed.insert(first_header_key.clone());
     let rows_collapsed = agent_sidebar::agent_panel_rows(&snapshot, &config, None, &collapsed);
     
-    let agent_count_collapsed = rows_collapsed.iter().filter(|r| matches!(r, agent_sidebar::AgentPanelRow::Agent(_))).count();
+    let agent_count_collapsed = rows_collapsed.iter().filter(|r| matches!(r, agent_sidebar::TabGrouped::Item(_))).count();
     
     // With the first group collapsed, should have fewer visible agents
     assert!(agent_count_collapsed < agent_count_expanded, 
@@ -183,7 +183,7 @@ fn agent_panel_rows_without_grouping_returns_flat_list() {
     let rows = agent_sidebar::agent_panel_rows(&snapshot, &config, None, &collapsed);
     
     // Should have no tab group headers when grouping is disabled
-    let header_count = rows.iter().filter(|r| matches!(r, agent_sidebar::AgentPanelRow::TabGroupHeader(_))).count();
+    let header_count = rows.iter().filter(|r| matches!(r, agent_sidebar::TabGrouped::Header(_))).count();
     assert_eq!(header_count, 0);
 }
 
@@ -198,7 +198,7 @@ fn agent_panel_rows_handles_machine_scoped_tab_groups() {
     
     // Should generate machine-scoped tab group keys
     let headers: Vec<_> = rows.iter().filter_map(|r| {
-        if let agent_sidebar::AgentPanelRow::TabGroupHeader(h) = r {
+        if let agent_sidebar::TabGrouped::Header(h) = r {
             Some(&h.tab_group_key)
         } else {
             None
@@ -220,7 +220,7 @@ fn agent_panel_tab_group_aggregates_status() {
     
     // Find the tab group header
     let header = rows.iter().find_map(|r| {
-        if let agent_sidebar::AgentPanelRow::TabGroupHeader(h) = r {
+        if let agent_sidebar::TabGrouped::Header(h) = r {
             Some(h)
         } else {
             None

@@ -595,19 +595,10 @@ fn render_pane_borders(
             continue;
         }
         let cell = &mut buf[(x, y)];
-        cell.set_symbol(symbol);
-        
-        // Try to get workspace-specific color by workspace label
-        let workspace_label = ws.custom_name.as_ref()
-            .map(String::as_str)
-            .unwrap_or(&ws.cached_auto_label);
-        let workspace_color = app.workspace_colors.get(workspace_label);
-        let color = if focused {
-            workspace_color.copied().unwrap_or(app.palette.accent)
-        } else {
-            workspace_color.copied().unwrap_or(app.palette.overlay0)
-        };
-        cell.set_style(Style::default().fg(color));
+        // The focused pane gets heavy lines so it stands out even when every
+        // pane in the space shares the same configured color.
+        cell.set_symbol(if focused { heavy_line_symbol(symbol) } else { symbol });
+        cell.set_style(pane_border_style(app, ws, focused));
     }
 
     render_pane_border_titles(app, ws, pane_infos, frame);
@@ -770,20 +761,7 @@ fn render_pane_border_titles(
             continue;
         }
         
-        // Try to get workspace-specific color by workspace label
-        let workspace_label = ws.custom_name.as_ref()
-            .map(String::as_str)
-            .unwrap_or(&ws.cached_auto_label);
-        let workspace_color = app.workspace_colors.get(workspace_label);
-        let color = if info.is_focused {
-            workspace_color.copied().unwrap_or(app.palette.accent)
-        } else {
-            workspace_color.copied().unwrap_or(app.palette.overlay0)
-        };
-        let mut style = Style::default().fg(color);
-        if info.is_focused {
-            style = style.add_modifier(Modifier::BOLD);
-        }
+        let style = pane_border_style(app, ws, info.is_focused);
         buf.set_stringn(
             start_x,
             y,
@@ -791,6 +769,57 @@ fn render_pane_border_titles(
             end_x.saturating_sub(start_x) as usize,
             style,
         );
+    }
+}
+
+/// Border style for a pane. With a configured space color the focused pane
+/// uses that color in bold while the other panes use a dimmed shade of it, so
+/// the selected pane is obvious without losing the space's identity.
+fn pane_border_style(app: &AppState, ws: &crate::workspace::Workspace, focused: bool) -> Style {
+    let workspace_label = ws
+        .custom_name
+        .as_deref()
+        .unwrap_or(&ws.cached_auto_label);
+    match (app.workspace_colors.get(workspace_label).copied(), focused) {
+        (Some(color), true) => Style::default().fg(color).add_modifier(Modifier::BOLD),
+        (Some(color), false) => {
+            Style::default().fg(dim_color(color, app.palette.surface_dim, app.palette.overlay0))
+        }
+        (None, true) => Style::default()
+            .fg(app.palette.accent)
+            .add_modifier(Modifier::BOLD),
+        (None, false) => Style::default().fg(app.palette.overlay0),
+    }
+}
+
+/// Blend an RGB color 60% toward `toward` (or toward black when that is not
+/// RGB). Non-RGB colors fall back to `fallback`.
+fn dim_color(color: Color, toward: Color, fallback: Color) -> Color {
+    let Color::Rgb(r, g, b) = color else {
+        return fallback;
+    };
+    let (tr, tg, tb) = match toward {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (0, 0, 0),
+    };
+    let mix = |c: u8, t: u8| ((u16::from(c) * 2 + u16::from(t) * 3) / 5) as u8;
+    Color::Rgb(mix(r, tr), mix(g, tg), mix(b, tb))
+}
+
+fn heavy_line_symbol(symbol: &'static str) -> &'static str {
+    match symbol {
+        "─" => "━",
+        "│" => "┃",
+        "┌" => "┏",
+        "┐" => "┓",
+        "└" => "┗",
+        "┘" => "┛",
+        "├" => "┣",
+        "┤" => "┫",
+        "┬" => "┳",
+        "┴" => "┻",
+        "┼" => "╋",
+        other => other,
     }
 }
 
@@ -1276,10 +1305,55 @@ mod tests {
             .unwrap();
 
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(2, 2)].symbol(), "┼");
+        // Cells touching the focused pane use heavy glyphs.
+        assert_eq!(buffer[(2, 2)].symbol(), "╋");
         assert_eq!(buffer[(2, 2)].style().fg, Some(app.palette.accent));
-        assert_eq!(buffer[(2, 1)].symbol(), "│");
+        assert_eq!(buffer[(2, 1)].symbol(), "┃");
         assert_eq!(buffer[(2, 1)].style().fg, Some(app.palette.accent));
+    }
+
+    #[test]
+    fn focused_pane_stands_out_when_space_has_a_color() {
+        let mut app = AppState::test_new();
+        let space_color = Color::Rgb(0xd2, 0xa6, 0x79);
+        app.workspace_colors.insert("test".into(), space_color);
+        app.view.terminal_area = Rect::new(0, 0, 8, 3);
+        app.view.pane_infos = vec![
+            PaneInfo {
+                id: PaneId::from_raw(1),
+                rect: Rect::new(0, 0, 4, 3),
+                inner_rect: Rect::default(),
+                scrollbar_rect: None,
+                borders: Borders::ALL,
+                is_focused: true,
+            },
+            PaneInfo {
+                id: PaneId::from_raw(2),
+                rect: Rect::new(5, 0, 3, 3),
+                inner_rect: Rect::default(),
+                scrollbar_rect: None,
+                borders: Borders::ALL,
+                is_focused: false,
+            },
+        ];
+        let mut ws = Workspace::test_new("test");
+        ws.custom_name = Some("test".into());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 3)).unwrap();
+        terminal
+            .draw(|frame| render_view_pane_borders(&app, &ws, &[], frame))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // Focused pane: heavy lines in the space color, bold.
+        assert_eq!(buffer[(0, 0)].symbol(), "┏");
+        assert_eq!(buffer[(0, 1)].symbol(), "┃");
+        assert_eq!(buffer[(0, 1)].style().fg, Some(space_color));
+        assert!(buffer[(0, 1)].style().add_modifier.contains(Modifier::BOLD));
+        // Unfocused pane: light lines in a dimmed shade of the same color.
+        assert_eq!(buffer[(7, 1)].symbol(), "│");
+        let dimmed = buffer[(7, 1)].style().fg.unwrap();
+        assert_ne!(dimmed, space_color);
+        assert!(matches!(dimmed, Color::Rgb(..)));
     }
 
     #[test]
