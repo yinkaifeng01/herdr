@@ -12,7 +12,9 @@ use super::*;
 
 pub(super) struct AgentRow {
     pub(super) pane_id: String,
-    pub(super) workspace_id: String,
+    pub(super) workspace_label: String,
+    pub(super) machine: Option<String>,
+    pub(super) agent_kind: Option<String>,
     pub(super) status: crate::api::schema::AgentStatus,
     pub(super) focused: bool,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
@@ -576,7 +578,17 @@ pub(super) fn agent_row(
     );
     Some(AgentRow {
         pane_id: agent.pane_id.clone(),
-        workspace_id: agent.workspace_id.clone(),
+        workspace_label: workspace.label.clone(),
+        machine: machine.map(String::from),
+        agent_kind: canonical_agent.map(|agent| {
+            let label = crate::detect::agent_label(agent);
+            // Capitalize first letter for display
+            let mut chars = label.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+            }
+        }),
         status: agent.agent_status,
         focused: agent.focused,
         rows,
@@ -597,7 +609,7 @@ pub(super) fn render_agent_row(
     };
     
     // Apply workspace color if configured
-    let workspace_color = config.workspace_color(None, &row.workspace_id);
+    let workspace_color = config.workspace_color(row.machine.as_deref(), &row.workspace_label);
     let name_fg = workspace_color.or_else(|| {
         if row.focused {
             Some(palette.text)
@@ -637,6 +649,18 @@ pub(super) fn render_agent_row(
             palette,
             rect.width.saturating_sub(indent as u16) as usize,
         ));
+        
+        // Show agent kind on first row after name
+        if index == 0 {
+            if let Some(kind) = &row.agent_kind {
+                let kind_fg = workspace_color.unwrap_or(palette.overlay1);
+                spans.push(ratatui::text::Span::styled(
+                    format!(" · {}", kind),
+                    Style::default().fg(kind_fg),
+                ));
+            }
+        }
+        
         Paragraph::new(Line::from(spans)).style(row_style).render(
             Rect::new(rect.x, rect.y + index as u16, rect.width, 1),
             buffer,

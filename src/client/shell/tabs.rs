@@ -92,10 +92,16 @@ pub(crate) fn render_tab_bar(
     let mut first_visible = None;
     let mut last_visible = None;
     
-    // Get workspace color if configured
+    // Get workspace color if configured by label
     let workspace_color = snapshot.focused_workspace_id
         .as_deref()
-        .and_then(|ws_id| config.workspace_color(None, ws_id));
+        .and_then(|ws_id| {
+            snapshot.workspaces
+                .iter()
+                .find(|ws| ws.workspace_id == ws_id)
+                .map(|ws| (&ws.label, None))
+        })
+        .and_then(|(label, machine)| config.workspace_color(machine, label));
     
     for (index, tab) in tabs.iter().enumerate().skip(*tab_scroll) {
         let name = tab_label(tab);

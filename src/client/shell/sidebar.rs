@@ -333,7 +333,8 @@ pub(crate) fn render_sidebar(
             state.selected_workspace_id.is_some(),
             dragged,
             palette,
-            &workspace.workspace_id,
+            &workspace.label,
+            None, // Local endpoint, no machine
             config,
         );
         let group_toggle = render_parent_group_toggle(
@@ -704,7 +705,8 @@ pub(in crate::client::shell) fn render_workspace_rows(
     navigating: bool,
     dragged: bool,
     palette: &Palette,
-    workspace_id: &str,
+    workspace_label: &str,
+    machine: Option<&str>,
     config: &ClientShellConfig,
 ) {
     for (row_index, row) in rows.iter().enumerate() {
@@ -741,7 +743,7 @@ pub(in crate::client::shell) fn render_workspace_rows(
         let highlighted = focused || dragged;
         
         // Apply workspace color if configured
-        let workspace_color = config.workspace_color(None, workspace_id);
+        let workspace_color = config.workspace_color(machine, workspace_label);
         let workspace_fg = workspace_color.or_else(|| {
             if highlighted {
                 Some(palette.text)

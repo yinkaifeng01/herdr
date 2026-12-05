@@ -10,13 +10,26 @@ pub(crate) const MAX_AGENT_START_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const AGENT_START_SETTLE_DELAY: Duration = Duration::from_secs(3);
 const INVALID_AGENT_TIMEOUT_MESSAGE: &str =
     "agent start timeout must be greater than 3000ms and at most 300000ms";
-const INVALID_AGENT_NAME_MESSAGE: &str = "agent name must start with a lowercase letter and contain only lowercase letters, digits, '-' or '_' (1-32 characters)";
+const INVALID_AGENT_NAME_MESSAGE: &str = "agent name must not be empty, not start/end with whitespace, and be 1-64 bytes (1-32 display width for CJK)";
 
 fn valid_agent_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some('a'..='z'))
-        && name.len() <= 32
-        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_'))
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    // Reject names that start or end with whitespace
+    if name.starts_with(char::is_whitespace) || name.ends_with(char::is_whitespace) {
+        return false;
+    }
+    // Check display width (CJK characters count as 2)
+    let width = unicode_width::UnicodeWidthStr::width(name);
+    if width == 0 || width > 32 {
+        return false;
+    }
+    // Allow Unicode letters, numbers, spaces, and common punctuation
+    // Reject control characters and line breaks
+    name.chars().all(|ch| {
+        !ch.is_control() || ch == ' '
+    })
 }
 
 impl App {
@@ -481,19 +494,27 @@ mod tests {
     use super::valid_agent_name;
 
     #[test]
-    fn agent_names_use_a_small_cli_safe_grammar() {
-        for name in ["a", "reviewer-one", "reviewer_2", &"a".repeat(32)] {
+    fn agent_names_support_unicode_and_cjk() {
+        // ASCII names
+        for name in ["a", "reviewer-one", "reviewer_2", "Agent One", "Reviewer", "1reviewer"] {
             assert!(valid_agent_name(name), "expected {name:?} to be valid");
         }
+        // Chinese names (CJK characters count as 2 display width)
+        for name in ["程序员", "设计师小王", "AI助手", "工程师123"] {
+            assert!(valid_agent_name(name), "expected {name:?} to be valid");
+        }
+        // Mixed names
+        for name in ["Agent 程序员", "Reviewer小王"] {
+            assert!(valid_agent_name(name), "expected {name:?} to be valid");
+        }
+        // Invalid names
         for name in [
-            "",
-            " reviewer",
-            "reviewer ",
-            "reviewer one",
-            "Reviewer",
-            "1reviewer",
-            "reviewer.one",
-            &"a".repeat(33),
+            "",              // empty
+            " reviewer",     // leading space
+            "reviewer ",     // trailing space
+            &"工".repeat(17), // 17 CJK chars = 34 display width (> 32 limit)
+            &"a".repeat(65), // > 64 bytes
+            "name\nwith\nnewline", // control chars
         ] {
             assert!(!valid_agent_name(name), "expected {name:?} to be invalid");
         }

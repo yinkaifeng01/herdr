@@ -597,8 +597,11 @@ fn render_pane_borders(
         let cell = &mut buf[(x, y)];
         cell.set_symbol(symbol);
         
-        // Try to get workspace-specific color
-        let workspace_color = app.workspace_colors.get(&ws.id);
+        // Try to get workspace-specific color by workspace label
+        let workspace_label = ws.custom_name.as_ref()
+            .map(String::as_str)
+            .unwrap_or(&ws.cached_auto_label);
+        let workspace_color = app.workspace_colors.get(workspace_label);
         let color = if focused {
             workspace_color.copied().unwrap_or(app.palette.accent)
         } else {
@@ -767,8 +770,11 @@ fn render_pane_border_titles(
             continue;
         }
         
-        // Try to get workspace-specific color
-        let workspace_color = app.workspace_colors.get(&ws.id);
+        // Try to get workspace-specific color by workspace label
+        let workspace_label = ws.custom_name.as_ref()
+            .map(String::as_str)
+            .unwrap_or(&ws.cached_auto_label);
+        let workspace_color = app.workspace_colors.get(workspace_label);
         let color = if info.is_focused {
             workspace_color.copied().unwrap_or(app.palette.accent)
         } else {

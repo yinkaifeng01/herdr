@@ -480,7 +480,8 @@ pub(super) fn render_expanded(
                     state.selected_workspace_id.is_some(),
                     false,
                     palette,
-                    &workspace.workspace_id,
+                    &workspace.label,
+                    Some(endpoint.label.as_str()), // Remote machine name
                     config,
                 );
                 if endpoint.status != ClientEndpointStatus::Online {

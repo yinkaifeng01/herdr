@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::parse_color;
 
 /// Tests for Feature A: Current workspace filtering
 #[test]
