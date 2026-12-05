@@ -480,6 +480,8 @@ pub(super) fn render_expanded(
                     state.selected_workspace_id.is_some(),
                     false,
                     palette,
+                    &workspace.workspace_id,
+                    config,
                 );
                 if endpoint.status != ClientEndpointStatus::Online {
                     buffer.set_style(

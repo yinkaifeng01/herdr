@@ -12,6 +12,7 @@ use super::*;
 
 pub(super) struct AgentRow {
     pub(super) pane_id: String,
+    pub(super) workspace_id: String,
     pub(super) status: crate::api::schema::AgentStatus,
     pub(super) focused: bool,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
@@ -575,6 +576,7 @@ pub(super) fn agent_row(
     );
     Some(AgentRow {
         pane_id: agent.pane_id.clone(),
+        workspace_id: agent.workspace_id.clone(),
         status: agent.agent_status,
         focused: agent.focused,
         rows,
@@ -593,17 +595,23 @@ pub(super) fn render_agent_row(
     } else {
         Style::default()
     };
-    let name_style = if row.focused {
-        Style::default()
-            .fg(palette.text)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(palette.subtext0)
-            .add_modifier(Modifier::BOLD)
-    };
+    
+    // Apply workspace color if configured
+    let workspace_color = config.workspace_color(None, &row.workspace_id);
+    let name_fg = workspace_color.or_else(|| {
+        if row.focused {
+            Some(palette.text)
+        } else {
+            Some(palette.subtext0)
+        }
+    });
+    let secondary_fg = workspace_color.unwrap_or(palette.overlay0);
+    
+    let name_style = Style::default()
+        .fg(name_fg.unwrap_or(palette.subtext0))
+        .add_modifier(Modifier::BOLD);
     let status_style = Style::default().fg(status_color(row.status, palette));
-    let secondary = Style::default().fg(palette.overlay0);
+    let secondary = Style::default().fg(secondary_fg);
     let icon = (
         status_icon(row.status, config.status_indicators),
         Style::default().fg(status_color(row.status, palette)),
