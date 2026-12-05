@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "support/isolated_env.rs"]
+mod isolated_env;
+
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

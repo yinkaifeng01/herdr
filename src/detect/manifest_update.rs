@@ -620,8 +620,12 @@ contains = ["{contains}"]
         let _ = fs::remove_dir_all(&dir);
         std::env::set_var("XDG_CONFIG_HOME", &config_dir);
         std::env::set_var("XDG_STATE_HOME", &state_dir);
-        crate::detect::manifest::reload_manifests();
-        let result = f();
+        // See detect::manifest::tests::with_manifest_dirs: one explicit path for
+        // the whole operation, immune to other modules' env mutations.
+        let result = crate::config::test_dirs::with_test_dirs(&config_dir, &state_dir, || {
+            crate::detect::manifest::reload_manifests();
+            f()
+        });
         match old_config {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),

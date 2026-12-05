@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/isolated_env.rs"]
+mod isolated_env;
+
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;

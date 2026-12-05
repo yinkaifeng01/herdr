@@ -2,6 +2,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/isolated_env.rs"]
+mod isolated_env;
+
 pub mod support;
 #[path = "support/terminal_screen.rs"]
 mod terminal_screen;

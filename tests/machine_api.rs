@@ -1,5 +1,8 @@
 #![cfg(all(unix, not(target_os = "macos")))]
 
+#[path = "support/isolated_env.rs"]
+mod isolated_env;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;

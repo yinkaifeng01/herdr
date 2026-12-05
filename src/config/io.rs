@@ -28,20 +28,212 @@ pub fn app_dir_name() -> &'static str {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join(app_dir_name());
+    #[cfg(test)]
+    if let Some(root) = test_dirs::explicit_root(test_dirs::Kind::Config) {
+        return root.join(app_dir_name());
     }
+    if let Some(dir) = env_path("XDG_CONFIG_HOME") {
+        return dir.join(app_dir_name());
+    }
+    #[cfg(test)]
+    return test_dirs::fallback_root()
+        .join("config")
+        .join(app_dir_name());
+    #[cfg(not(test))]
     platform_config_dir()
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
-        return PathBuf::from(dir).join(app_dir_name());
+    #[cfg(test)]
+    if let Some(root) = test_dirs::explicit_root(test_dirs::Kind::State) {
+        return root.join(app_dir_name());
     }
+    if let Some(dir) = env_path("XDG_STATE_HOME") {
+        return dir.join(app_dir_name());
+    }
+    #[cfg(test)]
+    return test_dirs::fallback_root()
+        .join("state")
+        .join(app_dir_name());
+    #[cfg(not(test))]
     platform_state_dir()
 }
 
+/// A path taken from the environment. Production builds accept any value; test
+/// builds only accept paths inside the temp directory (see [`test_dirs`]).
+fn env_path(var: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var(var).ok()?);
+    #[cfg(test)]
+    if !test_dirs::env_path_allowed(&path) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Unit tests must never resolve to the user's real config/state directories.
+///
+/// Tests isolate themselves by pointing `XDG_CONFIG_HOME`/`XDG_STATE_HOME` (or
+/// `HERDR_CONFIG_PATH`) at a temp dir, but many test modules mutate those
+/// variables under *different* locks, and the test process may also inherit
+/// values that point at a live install. Falling back to `%APPDATA%\herdr` /
+/// `%LOCALAPPDATA%\herdr` (or `~/.config/herdr`) — and in `--release` test
+/// builds `app_dir_name()` is the production `herdr` — is how detection
+/// manifest fixtures (`agent-detection/codex.toml`) leaked into a live install
+/// and pinned every Codex pane to idle. In test builds:
+///
+/// - a thread-local explicit root ([`with_test_dirs`]) wins over everything, so
+///   a test that writes files resolves one stable path for its whole operation
+///   regardless of what other threads do to the environment;
+/// - environment paths are honored only inside the temp directory, so
+///   inherited or restored values that point at a live install are ignored;
+/// - otherwise paths resolve under a per-process unique temp root.
+#[cfg(test)]
+pub(crate) mod test_dirs {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    const FALLBACK_PREFIX: &str = "herdr-test-fallback-";
+    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Kind {
+        Config,
+        State,
+    }
+
+    thread_local! {
+        static EXPLICIT: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn explicit_root(kind: Kind) -> Option<PathBuf> {
+        EXPLICIT.with(|roots| {
+            roots.borrow().as_ref().map(|(config, state)| match kind {
+                Kind::Config => config.clone(),
+                Kind::State => state.clone(),
+            })
+        })
+    }
+
+    /// Run `f` with config/state roots fixed for this thread. The roots play the
+    /// role of `XDG_CONFIG_HOME`/`XDG_STATE_HOME` (`app_dir_name()` is appended).
+    pub(crate) fn with_test_dirs<T>(
+        config_root: &Path,
+        state_root: &Path,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore(Option<(PathBuf, PathBuf)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = self.0.take();
+                EXPLICIT.with(|roots| *roots.borrow_mut() = previous);
+            }
+        }
+        let previous = EXPLICIT.with(|roots| {
+            roots
+                .borrow_mut()
+                .replace((config_root.to_path_buf(), state_root.to_path_buf()))
+        });
+        let _restore = Restore(previous);
+        f()
+    }
+
+    /// Accept an environment path only if it really stays inside a scratch
+    /// root: no `..` components, and its nearest existing ancestor — with
+    /// symlinks and Windows junctions resolved — is inside the (equally
+    /// resolved) temp dir, or `/tmp` on unix, which some tests use to keep
+    /// socket paths short on hosts whose temp dir is long (macOS `TMPDIR`).
+    pub(crate) fn env_path_allowed(path: &Path) -> bool {
+        env_path_allowed_within(path, &scratch_roots())
+    }
+
+    fn scratch_roots() -> Vec<PathBuf> {
+        let mut roots = vec![std::env::temp_dir()];
+        if cfg!(unix) {
+            roots.push(PathBuf::from("/tmp"));
+        }
+        roots
+    }
+
+    pub(super) fn env_path_allowed_within(path: &Path, roots: &[PathBuf]) -> bool {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        let Some(resolved) = resolve_existing_prefix(path) else {
+            return false;
+        };
+        roots.iter().any(|root| {
+            path.starts_with(root)
+                && std::fs::canonicalize(root).is_ok_and(|root| resolved.starts_with(root))
+        })
+    }
+
+    /// Canonicalize the nearest existing ancestor and re-append the
+    /// not-yet-created tail (which cannot contain links).
+    fn resolve_existing_prefix(path: &Path) -> Option<PathBuf> {
+        let mut existing = path;
+        let mut tail = Vec::new();
+        loop {
+            match std::fs::canonicalize(existing) {
+                Ok(resolved) => {
+                    return Some(tail.iter().rev().fold(resolved, |acc, part| acc.join(part)));
+                }
+                Err(_) => {
+                    tail.push(existing.file_name()?.to_os_string());
+                    existing = existing.parent()?;
+                }
+            }
+        }
+    }
+
+    /// Unique per test process (pid + start time, so PID reuse cannot pick up a
+    /// previous run's files). Roots older than a day are swept on first use;
+    /// libtest has no exit hook, and a killed run would leak them anyway.
+    pub(crate) fn fallback_root() -> PathBuf {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        ROOT.get_or_init(|| {
+            let temp = std::env::temp_dir();
+            sweep_stale(&temp);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default();
+            temp.join(format!("{FALLBACK_PREFIX}{}-{nanos}", std::process::id()))
+        })
+        .clone()
+    }
+
+    fn sweep_stale(temp: &Path) {
+        let Ok(entries) = std::fs::read_dir(temp) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(FALLBACK_PREFIX)
+            {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STALE_AFTER);
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 fn platform_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("APPDATA") {
         return PathBuf::from(dir).join(app_dir_name());
@@ -59,6 +251,7 @@ fn platform_config_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
 fn platform_config_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join(format!(".config/{}", app_dir_name()))
@@ -68,6 +261,7 @@ fn platform_config_dir() -> PathBuf {
 }
 
 #[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 fn platform_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(dir).join(app_dir_name());
@@ -85,6 +279,7 @@ fn platform_state_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
 fn platform_state_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join(format!(".local/state/{}", app_dir_name()))
@@ -193,8 +388,12 @@ pub(super) fn resolve_config_relative_path(path: &Path) -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
-    if let Ok(path) = std::env::var(CONFIG_PATH_ENV_VAR) {
-        return PathBuf::from(path);
+    #[cfg(test)]
+    if test_dirs::explicit_root(test_dirs::Kind::Config).is_some() {
+        return config_dir().join("config.toml");
+    }
+    if let Some(path) = env_path(CONFIG_PATH_ENV_VAR) {
+        return path;
     }
     config_dir().join("config.toml")
 }
@@ -751,6 +950,191 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 mod tests {
     use super::*;
 
+    /// The summary names the config file from `config_path()`. Resolve it
+    /// against a thread-local root so tests that set `HERDR_CONFIG_PATH`
+    /// concurrently (under other locks) cannot change the expected name.
+    fn summary_for_default_config(diagnostics: &[String]) -> Option<String> {
+        let root = std::env::temp_dir().join("herdr-summary-default-config");
+        test_dirs::with_test_dirs(&root, &root, || config_diagnostic_summary(diagnostics))
+    }
+
+    /// Explicit per-thread roots win over whatever the environment holds, so
+    /// the resolved paths can be asserted exactly even while other tests
+    /// mutate XDG variables concurrently.
+    #[test]
+    fn explicit_test_dirs_resolve_exactly_and_restore() {
+        let base = std::env::temp_dir().join(format!("herdr-explicit-dirs-{}", std::process::id()));
+        let (config_root, state_root) = (base.join("config"), base.join("state"));
+        let inner = base.join("inner");
+        test_dirs::with_test_dirs(&config_root, &state_root, || {
+            assert_eq!(config_dir(), config_root.join(app_dir_name()));
+            assert_eq!(state_dir(), state_root.join(app_dir_name()));
+            test_dirs::with_test_dirs(&inner, &inner, || {
+                assert_eq!(config_dir(), inner.join(app_dir_name()));
+            });
+            assert_eq!(config_dir(), config_root.join(app_dir_name()));
+        });
+        assert!(test_dirs::explicit_root(test_dirs::Kind::Config).is_none());
+    }
+
+    /// A scratch root owned by this test, and a directory guaranteed to be
+    /// outside it (a sibling of the scratch root).
+    fn scratch_and_outside(name: &str) -> (PathBuf, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("herdr-env-filter-{name}-{}", std::process::id()));
+        let scratch = base.join("scratch");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        (scratch, outside)
+    }
+
+    /// Deterministic inputs only: the filter is tested against an explicit
+    /// scratch root instead of whatever HOME/APPDATA/TEMP hold right now.
+    #[test]
+    fn env_path_filter_accepts_only_paths_that_stay_inside_scratch_root() {
+        let (scratch, outside) = scratch_and_outside("lexical");
+        let roots = [scratch.clone()];
+        let allowed = |path: &Path| test_dirs::env_path_allowed_within(path, &roots);
+
+        assert!(allowed(&scratch));
+        assert!(allowed(&scratch.join("config")), "not yet created child");
+        assert!(allowed(&scratch.join("a").join("b")), "deep missing child");
+        assert!(!allowed(&outside), "sibling outside the root");
+        assert!(!allowed(&outside.join("config")));
+        assert!(
+            !allowed(&scratch.join("..").join("outside")),
+            "parent components escape lexically"
+        );
+        assert!(!allowed(Path::new("relative/config")), "relative path");
+        let _ = std::fs::remove_dir_all(scratch.parent().unwrap());
+    }
+
+    /// A link inside the scratch root that resolves outside it (symlink on
+    /// unix, junction on Windows) must be rejected, for the link itself and
+    /// for not-yet-created paths below it.
+    #[test]
+    fn env_path_filter_rejects_links_that_resolve_outside_scratch_root() {
+        let (scratch, outside) = scratch_and_outside("links");
+        let link = scratch.join("escape");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        let roots = [scratch.clone()];
+        assert!(!test_dirs::env_path_allowed_within(&link, &roots));
+        assert!(!test_dirs::env_path_allowed_within(
+            &link.join("config").join("herdr"),
+            &roots
+        ));
+        // Removing a junction/symlink removes the link, not its target.
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&link).unwrap();
+        assert!(outside.is_dir());
+        let _ = std::fs::remove_dir_all(scratch.parent().unwrap());
+    }
+
+    #[test]
+    fn fallback_root_is_unique_per_process_and_stable() {
+        let fallback = test_dirs::fallback_root();
+        assert!(fallback.starts_with(std::env::temp_dir()), "{fallback:?}");
+        let name = fallback.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(&format!("herdr-test-fallback-{}-", std::process::id())),
+            "{name}"
+        );
+        assert_eq!(test_dirs::fallback_root(), fallback, "stable per process");
+    }
+
+    const RESOLUTION_PROBE_ENV: &str = "HERDR_TEST_RESOLUTION_PROBE";
+
+    /// Child half of `public_resolvers_ignore_inherited_outside_paths`. Runs
+    /// alone in its own process (`--exact`), so the environment it sees is
+    /// exactly what the parent set and nothing else mutates it.
+    #[test]
+    fn resolution_probe_child() {
+        let Some(inside_state) = std::env::var_os(RESOLUTION_PROBE_ENV) else {
+            return; // not spawned by the parent test: nothing to check
+        };
+        let fallback = test_dirs::fallback_root();
+        let expected_config = fallback.join("config").join(app_dir_name());
+        assert_eq!(
+            config_dir(),
+            expected_config,
+            "outside XDG_CONFIG_HOME ignored"
+        );
+        assert_eq!(
+            state_dir(),
+            PathBuf::from(inside_state).join(app_dir_name()),
+            "XDG_STATE_HOME inside scratch honored"
+        );
+        assert_eq!(
+            config_path(),
+            expected_config.join("config.toml"),
+            "outside HERDR_CONFIG_PATH ignored"
+        );
+        println!("resolution probe ok");
+    }
+
+    /// Exact results of the public resolvers with inherited values, verified
+    /// in a controlled child process so no concurrently running test can
+    /// change the environment between setting and reading it.
+    #[test]
+    fn public_resolvers_ignore_inherited_outside_paths() {
+        if std::env::var_os(RESOLUTION_PROBE_ENV).is_some() {
+            return; // never recurse from inside the child
+        }
+        let (scratch, outside) = scratch_and_outside("probe");
+        // `outside` lives under the temp dir too, so use a path the filter
+        // must reject regardless: the crate directory (cwd of `cargo test`)
+        // when it is outside temp, else a parent-escaping path.
+        let cwd = std::env::current_dir().unwrap();
+        let outside_root = if cwd.starts_with(std::env::temp_dir()) {
+            scratch.join("..").join("outside")
+        } else {
+            cwd.join("target").join("herdr-never-created-probe")
+        };
+        let inside_state = scratch.join("state");
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args([
+                "config::io::tests::resolution_probe_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RESOLUTION_PROBE_ENV, &inside_state)
+            .env("XDG_CONFIG_HOME", &outside_root)
+            .env("XDG_STATE_HOME", &inside_state)
+            .env(CONFIG_PATH_ENV_VAR, outside_root.join("config.toml"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("resolution probe ok"),
+            "probe child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !outside_root.exists(),
+            "probe must not create outside paths"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(scratch.parent().unwrap());
+    }
+
     #[test]
     fn upsert_top_level_bool_replaces_existing_value() {
         let content = "onboarding = true\n[keys]\nprefix = \"ctrl+b\"\n";
@@ -787,7 +1171,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml; herdr config check")
         );
     }
@@ -800,7 +1184,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml has unknown keys; herdr config check")
         );
     }
@@ -813,7 +1197,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml; herdr config check")
         );
     }
@@ -826,7 +1210,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml invalid; using defaults; herdr config check")
         );
     }
@@ -835,14 +1219,14 @@ mod tests {
     fn config_diagnostic_summary_reports_unreadable_config_impact() {
         let startup = vec!["config read error: permission denied; using defaults".to_string()];
         assert_eq!(
-            config_diagnostic_summary(&startup).as_deref(),
+            summary_for_default_config(&startup).as_deref(),
             Some("config.toml unreadable; using defaults; herdr config check")
         );
 
         let reload =
             vec!["config read error: permission denied; keeping current config".to_string()];
         assert_eq!(
-            config_diagnostic_summary(&reload).as_deref(),
+            summary_for_default_config(&reload).as_deref(),
             Some("config.toml unreadable; keeping current config; herdr config check")
         );
     }
@@ -855,7 +1239,7 @@ mod tests {
         ];
 
         assert_eq!(
-            config_diagnostic_summary(&diagnostics).as_deref(),
+            summary_for_default_config(&diagnostics).as_deref(),
             Some("config.toml invalid; keeping current config; herdr config check")
         );
     }
