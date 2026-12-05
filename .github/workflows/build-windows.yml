@@ -1,0 +1,66 @@
+name: Build Windows Binary
+
+on:
+  push:
+    branches:
+      - cursor/workspace-features-9ed8
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      
+      - name: Set up Zig
+        run: |
+          $ZigVersion = "0.16.0"
+          $ZigFile = "zig-windows-x86_64-$ZigVersion.zip"
+          Invoke-WebRequest -Uri "https://ziglang.org/download/$ZigVersion/$ZigFile" -OutFile "$ZigFile"
+          Expand-Archive "$ZigFile" -DestinationPath "C:\"
+          echo "C:\zig-windows-x86_64-$ZigVersion" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        shell: pwsh
+      
+      - name: Verify Zig installation
+        run: zig version
+      
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        env:
+          ZIG: zig
+      
+      - name: Get version
+        id: version
+        run: |
+          $version = & "target/x86_64-pc-windows-msvc/release/herdr.exe" --version
+          echo "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        shell: pwsh
+      
+      - name: Calculate SHA256
+        id: sha256
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 "target/x86_64-pc-windows-msvc/release/herdr.exe").Hash
+          echo "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        shell: pwsh
+      
+      - name: Create artifact directory
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts
+          Copy-Item "target/x86_64-pc-windows-msvc/release/herdr.exe" "artifacts/herdr.exe"
+          "${{ steps.sha256.outputs.sha256 }}" | Out-File -FilePath "artifacts/herdr.exe.sha256" -Encoding utf8
+          "${{ steps.version.outputs.version }}" | Out-File -FilePath "artifacts/version.txt" -Encoding utf8
+        shell: pwsh
+      
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: herdr-windows-x86_64
+          path: artifacts/
+          retention-days: 30
