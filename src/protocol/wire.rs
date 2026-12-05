@@ -1083,6 +1083,10 @@ pub struct ClientShellAgent {
     pub state_labels: Vec<(String, String)>,
     pub tokens: Vec<(String, String)>,
     pub focused: bool,
+    /// Background tasks the agent reports while it may itself be idle.
+    /// Older endpoints omit it; the client then shows no background marker.
+    #[serde(default)]
+    pub background_tasks: Option<u32>,
 }
 
 /// Origin-relative geometry for one pane in a rendered pane surface.

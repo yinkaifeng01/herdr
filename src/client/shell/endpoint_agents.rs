@@ -86,7 +86,12 @@ fn build_tab_grouped_rows(
             },
         ))
     });
-    super::agent_sidebar::group_rows_by_tab(items, |row| row.agent.status, collapsed_tab_groups)
+    super::agent_sidebar::group_rows_by_tab(
+        items,
+        |row| row.agent.status,
+        |row| row.agent.background_tasks,
+        collapsed_tab_groups,
+    )
 }
 
 pub(super) fn render_collapsed(

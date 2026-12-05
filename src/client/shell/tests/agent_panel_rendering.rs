@@ -62,6 +62,7 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
             state_labels: vec![],
             tokens: vec![],
             focused: false,
+            background_tasks: None,
         },
         ClientShellAgent {
             pane_id: "pane_local_2".into(),
@@ -78,6 +79,7 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
             state_labels: vec![],
             tokens: vec![],
             focused: false,
+            background_tasks: None,
         },
     ];
     
@@ -139,6 +141,7 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
             state_labels: vec![],
             tokens: vec![],
             focused: true,
+            background_tasks: None,
         },
         ClientShellAgent {
             pane_id: "pane_remote_2".into(),
@@ -155,6 +158,7 @@ fn agent_panel_renders_filtered_grouped_with_kind_labels() {
             state_labels: vec![],
             tokens: vec![],
             focused: false,
+            background_tasks: None,
         },
     ];
     

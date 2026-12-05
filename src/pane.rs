@@ -333,6 +333,38 @@ async fn publish_codex_prompt_observation(
     }
 }
 
+/// Publishes the background-task count only when it changes. The count is
+/// orthogonal to agent state: an idle agent may still own running shells.
+async fn publish_background_tasks_observation(
+    state_events: &mpsc::Sender<AppEvent>,
+    pane_id: PaneId,
+    agent: Option<Agent>,
+    content: &str,
+    detection: Option<&crate::detect::AgentDetection>,
+    process_exited: bool,
+    last_count: &mut Option<u32>,
+) {
+    let count = if process_exited {
+        None
+    } else if detection.is_none() {
+        // Agent-owned viewers (e.g. transcript) hide the live footer; keep
+        // the last observation instead of flickering the marker off.
+        return;
+    } else {
+        crate::detect::background::detect_background_tasks(agent, content)
+    };
+    if count == *last_count {
+        return;
+    }
+    *last_count = count;
+    if let Err(err) = state_events
+        .send(AppEvent::BackgroundTasksObserved { pane_id, count })
+        .await
+    {
+        warn!(pane = pane_id.raw(), %err, "failed to deliver background task observation");
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct AgentDetectionPublishUpdate {
     state: AgentState,
@@ -965,6 +997,7 @@ fn spawn_basic_detection_task(
         let mut agent_startup_grace_until = None;
         let mut pending_idle = PendingIdleConfirmation::default();
         let mut last_codex_prompt_ready = false;
+        let mut last_background_tasks: Option<u32> = None;
         let mut last_self_reported_shell_check = None;
         let mut agent_job = AgentJobTracker::default();
 
@@ -980,6 +1013,10 @@ fn spawn_basic_detection_task(
                     publish_codex_prompt_observation(
                         &state_events, pane_id, Some(Agent::Codex), "", None, false,
                         &mut last_codex_prompt_ready,
+                    ).await;
+                    publish_background_tasks_observation(
+                        &state_events, pane_id, None, "", None, true,
+                        &mut last_background_tasks,
                     ).await;
                     agent_presence = AgentDetectionPresence::from_agent(None);
                     state = AgentState::Unknown;
@@ -1101,6 +1138,7 @@ fn spawn_basic_detection_task(
                     if agent_changed {
                         pending_idle.clear();
                         last_codex_prompt_ready = false;
+                        last_background_tasks = None;
                         last_screen_scan_detection_content_seq = None;
                         // A replacement agent must not inherit OSC evidence
                         // from the previous process; a first acquisition keeps
@@ -1193,6 +1231,16 @@ fn spawn_basic_detection_task(
                 screen_detection.as_ref(),
                 process_exited,
                 &mut last_codex_prompt_ready,
+            )
+            .await;
+            publish_background_tasks_observation(
+                &state_events,
+                pane_id,
+                agent,
+                content,
+                screen_detection.as_ref(),
+                process_exited,
+                &mut last_background_tasks,
             )
             .await;
             let Some(screen_detection) = screen_detection else {
@@ -2890,6 +2938,7 @@ impl PaneRuntime {
                 let mut agent_startup_grace_until = None;
                 let mut pending_idle = PendingIdleConfirmation::default();
                 let mut last_codex_prompt_ready = false;
+                let mut last_background_tasks: Option<u32> = None;
                 let mut last_self_reported_shell_check = None;
                 let mut agent_job = AgentJobTracker::default();
 
@@ -2915,6 +2964,10 @@ impl PaneRuntime {
                             publish_codex_prompt_observation(
                                 &state_events, pane_id, Some(Agent::Codex), "", None, false,
                                 &mut last_codex_prompt_ready,
+                            ).await;
+                            publish_background_tasks_observation(
+                                &state_events, pane_id, None, "", None, true,
+                                &mut last_background_tasks,
                             ).await;
                             agent_presence = AgentDetectionPresence::from_agent(None);
                             state = AgentState::Unknown;
@@ -3072,6 +3125,7 @@ impl PaneRuntime {
                                 {
                                     pending_idle.clear();
                                     last_codex_prompt_ready = false;
+                                    last_background_tasks = None;
                                     last_screen_scan_detection_content_seq = None;
                                     // A replacement agent must not inherit OSC
                                     // evidence from the previous process; a first
@@ -3201,6 +3255,16 @@ impl PaneRuntime {
                         screen_detection.as_ref(),
                         process_exited,
                         &mut last_codex_prompt_ready,
+                    )
+                    .await;
+                    publish_background_tasks_observation(
+                        &state_events,
+                        pane_id,
+                        agent,
+                        content,
+                        screen_detection.as_ref(),
+                        process_exited,
+                        &mut last_background_tasks,
                     )
                     .await;
                     let Some(screen_detection) = screen_detection else {

@@ -145,6 +145,8 @@ pub struct TerminalState {
     agent_name_owner: Option<AgentNameOwner>,
     managed_agent: Option<ManagedAgent>,
     codex_prompt_ready: bool,
+    /// Background tasks the agent's own chrome reports; orthogonal to state.
+    background_tasks: Option<u32>,
     managed_agent_launch_session: Option<crate::agent_resume::PersistedAgentSession>,
     hook_report_sequences: HashMap<String, u64>,
     suppressed_full_lifecycle_hook_reports: HashMap<String, SuppressedFullLifecycleHookReport>,
@@ -185,6 +187,7 @@ impl TerminalState {
             agent_name_owner: None,
             managed_agent: None,
             codex_prompt_ready: false,
+            background_tasks: None,
             managed_agent_launch_session: None,
             hook_report_sequences: HashMap::new(),
             suppressed_full_lifecycle_hook_reports: HashMap::new(),
@@ -424,6 +427,9 @@ impl TerminalState {
                     != self.current_session_identity_for_persistence(),
                 agent_released: false,
             };
+        }
+        if process_exited || agent.is_none() || agent != self.detected_agent {
+            self.background_tasks = None;
         }
         self.detected_agent = agent;
         if process_exited || agent != Some(Agent::Codex) || fallback_state == AgentState::Blocked {
@@ -2185,6 +2191,22 @@ impl TerminalState {
         }
         self.codex_prompt_ready = ready;
         Some(TerminalStateMutation::default())
+    }
+
+    /// Background task count reported by the detected agent, if any.
+    pub fn background_tasks(&self) -> Option<u32> {
+        self.detected_agent.and(self.background_tasks)
+    }
+
+    /// Records the background task count observed on the agent's screen.
+    /// Returns true when the stored value changed.
+    pub fn observe_background_tasks(&mut self, count: Option<u32>) -> bool {
+        let count = count.filter(|count| *count > 0);
+        if self.background_tasks == count {
+            return false;
+        }
+        self.background_tasks = count;
+        true
     }
 
     pub fn managed_agent_kind(&self) -> Option<Agent> {

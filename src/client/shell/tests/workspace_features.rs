@@ -324,6 +324,7 @@ fn make_test_snapshot_with_workspaces() -> crate::protocol::ClientShellSnapshot 
                 state_labels: vec![],
                 tokens: vec![],
                 state_change_seq: 1,
+                background_tasks: None,
             },
             ClientShellAgent {
                 pane_id: "pane_2".to_string(),
@@ -340,6 +341,7 @@ fn make_test_snapshot_with_workspaces() -> crate::protocol::ClientShellSnapshot 
                 state_labels: vec![],
                 tokens: vec![],
                 state_change_seq: 2,
+                background_tasks: None,
             },
             ClientShellAgent {
                 pane_id: "pane_3".to_string(),
@@ -356,6 +358,7 @@ fn make_test_snapshot_with_workspaces() -> crate::protocol::ClientShellSnapshot 
                 state_labels: vec![],
                 tokens: vec![],
                 state_change_seq: 3,
+                background_tasks: None,
             },
         ],
         commands: vec![],

@@ -17,6 +17,8 @@ pub(super) struct AgentRow {
     pub(super) agent_kind: Option<String>,
     pub(super) status: crate::api::schema::AgentStatus,
     pub(super) focused: bool,
+    /// Background tasks the agent reports; orthogonal to `status`.
+    pub(super) background_tasks: Option<u32>,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
 }
 
@@ -30,6 +32,8 @@ pub(super) struct TabGroupHeader {
     pub(super) workspace: String,
     pub(super) agent_count: usize,
     pub(super) status: crate::api::schema::AgentStatus,
+    /// True when any agent in the group reports background tasks.
+    pub(super) background: bool,
     pub(super) collapsed: bool,
 }
 
@@ -107,6 +111,7 @@ pub(super) fn tab_group_info(
 pub(super) fn group_rows_by_tab<T>(
     items: impl IntoIterator<Item = (TabGroupInfo, T)>,
     status_of: impl Fn(&T) -> crate::api::schema::AgentStatus,
+    background_of: impl Fn(&T) -> Option<u32>,
     collapsed_tab_groups: &std::collections::HashSet<String>,
 ) -> Vec<TabGrouped<T>> {
     let mut groups: Vec<(TabGroupInfo, Vec<T>)> = Vec::new();
@@ -127,6 +132,7 @@ pub(super) fn group_rows_by_tab<T>(
             .map(&status_of)
             .reduce(highest_priority_status)
             .unwrap_or(crate::api::schema::AgentStatus::Idle);
+        let background = items.iter().any(|item| background_of(item).is_some());
         let collapsed = collapsed_tab_groups.contains(&info.collapse_key);
         rows.push(TabGrouped::Header(TabGroupHeader {
             tab_group_key: info.collapse_key,
@@ -135,6 +141,7 @@ pub(super) fn group_rows_by_tab<T>(
             workspace: info.workspace,
             agent_count: items.len(),
             status,
+            background,
             collapsed,
         }));
         if !collapsed {
@@ -321,7 +328,7 @@ pub(super) fn render_tab_group_header(
     let label_fg = config
         .workspace_color(header.machine.as_deref(), &header.workspace)
         .unwrap_or(palette.overlay1);
-    let line = Line::from(vec![
+    let mut spans = vec![
         ratatui::text::Span::styled(
             format!("{collapse_icon} "),
             Style::default().fg(palette.overlay0),
@@ -338,7 +345,14 @@ pub(super) fn render_tab_group_header(
             format!(" ({})", header.agent_count),
             Style::default().fg(palette.overlay0),
         ),
-    ]);
+    ];
+    if header.background {
+        spans.push(ratatui::text::Span::styled(
+            format!(" {BACKGROUND_TASK_MARKER}"),
+            background_marker_style(palette),
+        ));
+    }
+    let line = Line::from(spans);
     // Paragraph lays out by display width, so wide (CJK) characters are kept
     // whole and the label is clipped at the cell boundary, never mid-glyph.
     Paragraph::new(line).render(Rect::new(rect.x, rect.y, rect.width, 1), buffer);
@@ -523,7 +537,12 @@ pub(super) fn agent_panel_rows(
             let row = agent_row_with_context(snapshot, &pane_id, config, machine, true)?;
             Some((info, row))
         });
-    group_rows_by_tab(items, |row| row.status, collapsed_tab_groups)
+    group_rows_by_tab(
+        items,
+        |row| row.status,
+        |row| row.background_tasks,
+        collapsed_tab_groups,
+    )
 }
 
 pub(super) fn highest_priority_status(
@@ -648,6 +667,8 @@ pub(super) fn agent_row_with_context(
             .flatten(),
         status: agent.agent_status,
         focused: agent.focused,
+        // Some(0) means "running, count unknown" and renders a bare marker.
+        background_tasks: agent.background_tasks,
         rows,
     })
 }
@@ -713,10 +734,18 @@ pub(super) fn render_agent_row(
     } else {
         row.rows.clone()
     };
+    let marker = row.background_tasks.map(background_task_marker);
     for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
         let indent = if index == 0 { 1 } else { 3 };
+        let available = rect.width.saturating_sub(indent as u16) as usize;
+        // The background marker is reserved first so a long (CJK) name is
+        // clipped before the marker ever is.
+        let marker_width = match (index, &marker) {
+            (0, Some(marker)) if display_width(marker) < available => display_width(marker),
+            _ => 0,
+        };
         let mut spans = vec![ratatui::text::Span::raw(" ".repeat(indent))];
-        spans.extend(crate::ui::resolved_token_spans(
+        let token_spans = crate::ui::resolved_token_spans(
             tokens,
             icon,
             status_style,
@@ -724,17 +753,34 @@ pub(super) fn render_agent_row(
             secondary,
             secondary,
             palette,
-            rect.width.saturating_sub(indent as u16) as usize,
-        ));
-        
+            available - marker_width,
+        );
+        let used: usize = token_spans
+            .iter()
+            .map(|span| display_width(span.content.as_ref()))
+            .sum();
+        spans.extend(token_spans);
+
         // Show agent kind on first row after name
         if index == 0 {
             if let Some(kind) = &row.agent_kind {
-                let kind_fg = workspace_color.unwrap_or(palette.overlay1);
-                spans.push(ratatui::text::Span::styled(
-                    format!(" · {}", kind),
-                    Style::default().fg(kind_fg),
-                ));
+                let kind_text = format!(" · {}", kind);
+                if marker_width == 0 || used + display_width(&kind_text) + marker_width <= available
+                {
+                    let kind_fg = workspace_color.unwrap_or(palette.overlay1);
+                    spans.push(ratatui::text::Span::styled(
+                        kind_text,
+                        Style::default().fg(kind_fg),
+                    ));
+                }
+            }
+            if marker_width > 0 {
+                if let Some(marker) = &marker {
+                    spans.push(ratatui::text::Span::styled(
+                        marker.clone(),
+                        background_marker_style(palette),
+                    ));
+                }
             }
         }
         
@@ -743,6 +789,23 @@ pub(super) fn render_agent_row(
             buffer,
         );
     }
+}
+
+/// Shown after agents (and on tab group headers) that report background tasks.
+pub(super) const BACKGROUND_TASK_MARKER: &str = "⟳";
+
+/// ` ⟳N` for a known count, ` ⟳` when the count is unknown (zero).
+pub(super) fn background_task_marker(count: u32) -> String {
+    if count == 0 {
+        format!(" {BACKGROUND_TASK_MARKER}")
+    } else {
+        format!(" {BACKGROUND_TASK_MARKER}{count}")
+    }
+}
+
+/// Calm color: background work is informational, not an alert.
+pub(super) fn background_marker_style(palette: &crate::app::state::Palette) -> Style {
+    Style::default().fg(palette.blue)
 }
 
 fn put_text(buffer: &mut Buffer, x: u16, y: u16, width: u16, text: &str, style: Style) {

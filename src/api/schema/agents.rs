@@ -216,6 +216,10 @@ pub struct AgentInfo {
     pub launch_pending: bool,
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub interactive_ready: bool,
+    /// Background tasks (shells, terminals, sub-agents) the agent reports while
+    /// it may itself be idle. Absent when none are visible or unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<u32>,
     #[serde(default)]
     pub state_change_seq: u64,
     /// The current idle transition completed work, independently of who has viewed it.
