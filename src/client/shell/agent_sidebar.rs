@@ -429,7 +429,6 @@ pub(super) fn agent_panel_rows(
     let mut rows = Vec::new();
     let mut current_tab_key: Option<String> = None;
     let mut tab_agents: Vec<AgentRow> = Vec::new();
-    let mut tab_machine: Option<String> = None;
     let mut tab_workspace = String::new();
     let mut tab_label = String::new();
     let mut tab_status = crate::api::schema::AgentStatus::Idle;
