@@ -22,10 +22,11 @@ jobs:
       - name: Set up Zig
         run: |
           $ZigVersion = "0.16.0"
-          $ZigFile = "zig-windows-x86_64-$ZigVersion.zip"
+          $ZigFile = "zig-x86_64-windows-$ZigVersion.zip"
+          $ZigDir = "zig-x86_64-windows-$ZigVersion"
           Invoke-WebRequest -Uri "https://ziglang.org/download/$ZigVersion/$ZigFile" -OutFile "$ZigFile"
           Expand-Archive "$ZigFile" -DestinationPath "C:\"
-          echo "C:\zig-windows-x86_64-$ZigVersion" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\$ZigDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         shell: pwsh
       
       - name: Verify Zig installation
