@@ -332,9 +332,13 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Set to "" to leave the outer terminal title alone.
 # window_title = "{hostname}: {workspace}"
 
-# Agent panel ordering: "spaces" (grouped by space) or "priority" (attention queue).
-# "workspaces" is accepted as an alias for "spaces".
+# Agent panel ordering: "spaces" (grouped by space), "priority" (attention queue),
+# or "current_space" (only agents from the focused workspace).
+# "workspaces" is an alias for "spaces", "current_workspace" for "current_space".
 # agent_panel_sort = "spaces"
+
+# Group agents by tab in the sidebar with collapsible headers. Default: false.
+# agent_panel_group_by_tab = false
 
 # Agent status indicators: "dots" preserves the compact color marks; "symbols" uses
 # distinct static glyphs for blocked, working, done, idle, and unknown states.
@@ -343,6 +347,12 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Accent color for highlights, borders, and navigation UI.
 # Accepts: hex (#89b4fa), named colors (cyan, blue, magenta), or rgb(r,g,b)
 # accent = "cyan"
+
+# Per-workspace accent colors for pane borders, tab bars, and sidebar.
+# Maps workspace name to hex color. Use "machine · workspace" for machine-specific colors.
+# [ui.workspace_colors]
+# "SuperStylist_my_f2u" = "#89b4fa"
+# "Gymnastics_UI" = "#fab387"
 
 # Expanded agent rows. Built-ins are state_icon, state_text, machine, workspace, tab,
 # pane, agent, terminal_title, and terminal_title_stripped.

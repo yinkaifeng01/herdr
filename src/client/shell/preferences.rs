@@ -28,6 +28,9 @@ pub(super) struct ClientChromePreferences {
     pub(super) collapsed_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) remote_collapsed_groups: Vec<ClientRemoteCollapsedGroups>,
+    /// Collapsed tab groups in agent panel: "machine · workspace · tab" or "workspace · tab"
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) collapsed_tab_groups: Vec<String>,
 }
 
 pub(super) fn path_for_local_endpoint(socket_path: &Path) -> PathBuf {

@@ -692,6 +692,7 @@ pub enum AgentPanelSort {
     #[default]
     Spaces,
     Priority,
+    CurrentSpace,
 }
 
 #[derive(Debug, Clone)]

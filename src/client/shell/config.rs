@@ -48,6 +48,8 @@ impl ClientShellState {
             })
             .collect::<Vec<_>>();
         remote_collapsed_groups.sort_by(|left, right| left.profile_id.cmp(&right.profile_id));
+        let mut collapsed_tab_groups = self.collapsed_tab_groups.iter().cloned().collect::<Vec<_>>();
+        collapsed_tab_groups.sort();
         let preferences = preferences::ClientChromePreferences {
             sidebar_width: self.sidebar_width_manual.then_some(self.sidebar_width),
             sidebar_section_split: self
@@ -61,6 +63,7 @@ impl ClientShellState {
                 .then_some(self.config.agent_panel_sort),
             collapsed_groups,
             remote_collapsed_groups,
+            collapsed_tab_groups,
         };
         if let Err(error) = preferences::store(path, preferences) {
             self.set_endpoint_error(error);
@@ -110,6 +113,14 @@ impl ClientShellState {
 }
 
 impl ClientShellConfig {
+    /// Get workspace color if configured. Tries "machine · workspace" then "workspace".
+    pub(super) fn workspace_color(&self, machine: Option<&str>, workspace: &str) -> Option<ratatui::style::Color> {
+        let with_machine = machine.map(|m| format!("{} · {}", m, workspace));
+        let key = with_machine.as_deref().and_then(|k| self.workspace_colors.get(k))
+            .or_else(|| self.workspace_colors.get(workspace))?;
+        Some(crate::config::parse_color(key))
+    }
+
     pub(crate) fn from_config(config: &Config) -> Self {
         let theme_runtime = crate::app::client_theme_runtime_from_config(config);
         Self {
@@ -124,7 +135,9 @@ impl ClientShellConfig {
             spaces: config.ui.sidebar.spaces.clone(),
             agents: config.ui.sidebar.agents.clone(),
             agent_panel_sort: config.ui.agent_panel_sort,
+            agent_panel_group_by_tab: config.ui.agent_panel_group_by_tab,
             status_indicators: config.ui.status_indicators,
+            workspace_colors: config.ui.workspace_colors.clone(),
             sound_enabled: config.ui.sound.enabled,
             toast_delivery: config.ui.toast.delivery,
             toast_delay_seconds: config.ui.toast.delay_seconds,
@@ -351,7 +364,9 @@ impl ClientShellConfig {
                 self.spaces = ui.sidebar.spaces.clone();
                 self.agents = ui.sidebar.agents.clone();
                 self.agent_panel_sort = ui.agent_panel_sort;
+                self.agent_panel_group_by_tab = ui.agent_panel_group_by_tab;
                 self.status_indicators = ui.status_indicators;
+                self.workspace_colors = ui.workspace_colors.clone();
                 self.sound_enabled = ui.sound.enabled;
                 self.toast_delivery = ui.toast.delivery;
                 self.toast_delay_seconds = ui.toast.delay_seconds;

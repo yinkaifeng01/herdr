@@ -17,6 +17,21 @@ pub(super) struct AgentRow {
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
 }
 
+pub(super) struct TabGroupHeader {
+    pub(super) tab_group_key: String,
+    pub(super) machine: Option<String>,
+    pub(super) workspace: String,
+    pub(super) tab: String,
+    pub(super) agent_count: usize,
+    pub(super) status: crate::api::schema::AgentStatus,
+    pub(super) collapsed: bool,
+}
+
+pub(super) enum AgentPanelRow {
+    TabGroupHeader(TabGroupHeader),
+    Agent(AgentRow),
+}
+
 pub(super) fn ordered_agent_pane_ids(
     snapshot: &ClientShellSnapshot,
     sort: crate::config::AgentPanelSortConfig,
@@ -35,6 +50,14 @@ pub(super) fn ordered_agent_pane_ids(
             .collect();
     }
     let mut agents = snapshot.agents.iter().collect::<Vec<_>>();
+    
+    // Filter by current workspace if in CurrentSpace mode
+    if sort == crate::config::AgentPanelSortConfig::CurrentSpace {
+        if let Some(focused_ws) = snapshot.focused_workspace_id.as_deref() {
+            agents.retain(|agent| agent.workspace_id == focused_ws);
+        }
+    }
+    
     if sort == crate::config::AgentPanelSortConfig::Priority {
         agents.sort_by_key(|agent| {
             (
@@ -121,6 +144,7 @@ pub(super) fn render_agent_panel_header(
     let sort_label = agent_view_label.unwrap_or(match config.agent_panel_sort {
         crate::config::AgentPanelSortConfig::Spaces => "grouped",
         crate::config::AgentPanelSortConfig::Priority => "priority",
+        crate::config::AgentPanelSortConfig::CurrentSpace => "current",
     });
     let sort_width = display_width(sort_label).min(area.width as usize) as u16;
     let sort_rect = Rect::new(
@@ -243,6 +267,106 @@ pub(super) fn agent_rows(
         .into_iter()
         .filter_map(|pane_id| agent_row(snapshot, &pane_id, config, machine))
         .collect()
+}
+
+pub(super) fn agent_panel_rows(
+    snapshot: &ClientShellSnapshot,
+    config: &ClientShellConfig,
+    machine: Option<&str>,
+    collapsed_tab_groups: &std::collections::HashSet<String>,
+) -> Vec<AgentPanelRow> {
+    if !config.agent_panel_group_by_tab {
+        return agent_rows(snapshot, config, machine)
+            .into_iter()
+            .map(AgentPanelRow::Agent)
+            .collect();
+    }
+
+    let pane_ids = ordered_agent_pane_ids(snapshot, config.agent_panel_sort);
+    let mut rows = Vec::new();
+    let mut current_tab_key: Option<String> = None;
+    let mut tab_agents: Vec<AgentRow> = Vec::new();
+    let mut tab_machine: Option<String> = None;
+    let mut tab_workspace = String::new();
+    let mut tab_label = String::new();
+    let mut tab_status = crate::api::schema::AgentStatus::Idle;
+
+    for pane_id in pane_ids {
+        let Some(agent_data) = snapshot.agents.iter().find(|a| a.pane_id == pane_id) else {
+            continue;
+        };
+        let Some(workspace) = snapshot.workspaces.iter().find(|w| w.workspace_id == agent_data.workspace_id) else {
+            continue;
+        };
+        let tab = snapshot.tabs.iter().find(|t| t.tab_id == agent_data.tab_id);
+        
+        let tab_count = snapshot.tabs.iter().filter(|t| t.workspace_id == agent_data.workspace_id).count();
+        let tab_name = tab.filter(|t| tab_count > 1 || t.custom_label).map(|t| t.label.as_str()).unwrap_or("");
+        
+        let tab_key = format!(
+            "{}{}{}",
+            machine.map(|m| format!("{} · ", m)).unwrap_or_default(),
+            workspace.label,
+            if !tab_name.is_empty() { format!(" · {}", tab_name) } else { String::new() }
+        );
+
+        if current_tab_key.as_ref() != Some(&tab_key) {
+            if let Some(key) = current_tab_key.take() {
+                let collapsed = collapsed_tab_groups.contains(&key);
+                rows.push(AgentPanelRow::TabGroupHeader(TabGroupHeader {
+                    tab_group_key: key.clone(),
+                    machine: tab_machine.clone(),
+                    workspace: tab_workspace.clone(),
+                    tab: tab_label.clone(),
+                    agent_count: tab_agents.len(),
+                    status: tab_status,
+                    collapsed,
+                }));
+                if !collapsed {
+                    rows.extend(tab_agents.drain(..).map(AgentPanelRow::Agent));
+                } else {
+                    tab_agents.clear();
+                }
+            }
+            current_tab_key = Some(tab_key.clone());
+            tab_machine = machine.map(String::from);
+            tab_workspace = workspace.label.clone();
+            tab_label = tab_name.to_string();
+            tab_status = agent_data.agent_status;
+        }
+
+        if let Some(row) = agent_row(snapshot, &pane_id, config, machine) {
+            tab_status = highest_priority_status(tab_status, row.status);
+            tab_agents.push(row);
+        }
+    }
+
+    if let Some(key) = current_tab_key {
+        let collapsed = collapsed_tab_groups.contains(&key);
+        rows.push(AgentPanelRow::TabGroupHeader(TabGroupHeader {
+            tab_group_key: key,
+            machine: tab_machine,
+            workspace: tab_workspace,
+            tab: tab_label,
+            agent_count: tab_agents.len(),
+            status: tab_status,
+            collapsed,
+        }));
+        if !collapsed {
+            rows.extend(tab_agents.into_iter().map(AgentPanelRow::Agent));
+        }
+    }
+
+    rows
+}
+
+fn highest_priority_status(
+    a: crate::api::schema::AgentStatus,
+    b: crate::api::schema::AgentStatus,
+) -> crate::api::schema::AgentStatus {
+    let priority_a = status_priority(a);
+    let priority_b = status_priority(b);
+    if priority_a >= priority_b { a } else { b }
 }
 
 pub(super) fn agent_row(
