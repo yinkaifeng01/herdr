@@ -46,6 +46,11 @@ impl App {
                 self.handle_api_worktree_read_finished(*result);
                 changes_workspace
             }
+            AppEvent::BackgroundTasksObserved {
+                pane_id,
+                observer,
+                count,
+            } => self.handle_background_tasks_observed(pane_id, observer, count),
             ev @ AppEvent::TerminalBell { .. } => {
                 self.handle_internal_event(ev);
                 false
@@ -82,6 +87,32 @@ impl App {
         changed
     }
 
+    /// Applies a background-task observation only when it comes from the
+    /// pane's current runtime; a queued observation from a replaced or
+    /// restarted runtime is dropped. Requests a render only on change.
+    fn handle_background_tasks_observed(
+        &mut self,
+        pane_id: crate::layout::PaneId,
+        observer: u64,
+        count: Option<u32>,
+    ) -> bool {
+        let current = self.find_pane(pane_id).and_then(|(ws_idx, _)| {
+            self.state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+                .map(|runtime| runtime.background_observer())
+        });
+        if current != Some(observer) {
+            return false;
+        }
+        let changed = self.state.observe_background_tasks(pane_id, count);
+        if changed {
+            // Client shells receive agent metadata through the render-time snapshot.
+            self.render_dirty.request_generic();
+            self.render_notify.notify_one();
+        }
+        changed
+    }
+
     pub(crate) fn handle_internal_event(&mut self, ev: AppEvent) {
         let _ = self.handle_internal_event_with_pane_updates(ev);
     }
@@ -90,6 +121,15 @@ impl App {
         &mut self,
         ev: AppEvent,
     ) -> Vec<crate::app::actions::PaneStateUpdate> {
+        if let AppEvent::BackgroundTasksObserved {
+            pane_id,
+            observer,
+            count,
+        } = ev
+        {
+            self.handle_background_tasks_observed(pane_id, observer, count);
+            return Vec::new();
+        }
         let mut worktree_restore_failed = false;
         let ev = match ev {
             AppEvent::WorktreeRuntimeRestoreFailed {
@@ -1483,6 +1523,69 @@ mod tests {
         )
         .await
         .expect("matching agent detection runtime should be reset");
+    }
+
+    #[tokio::test]
+    async fn background_task_observation_from_replaced_runtime_is_rejected() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("bg-runtime")];
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .detected_agent = Some(Agent::Claude);
+        let (old_runtime, _old_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        let old_observer = old_runtime.background_observer();
+        app.terminal_runtimes
+            .insert(terminal_id.clone(), old_runtime);
+        let observe = |app: &mut App, observer, count| {
+            app.handle_internal_event_with_render_impact(AppEvent::BackgroundTasksObserved {
+                pane_id,
+                observer,
+                count,
+            })
+        };
+        let background = |app: &App| app.state.terminals[&terminal_id].background_tasks();
+
+        assert!(observe(&mut app, old_observer, Some(3)));
+        assert_eq!(background(&app), Some(3));
+        // Unchanged observations do not request a refresh.
+        assert!(!observe(&mut app, old_observer, Some(3)));
+
+        // In-place restart: same pane and terminal ids, new runtime; respawn
+        // clears runtime identity, including background tasks.
+        let (new_runtime, _new_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        let new_observer = new_runtime.background_observer();
+        assert_ne!(old_observer, new_observer);
+        if let Some(old) = app
+            .terminal_runtimes
+            .insert(terminal_id.clone(), new_runtime)
+        {
+            old.shutdown();
+        }
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.clear_agent_runtime_identity_after_respawn();
+        terminal.detected_agent = Some(Agent::Claude);
+        assert_eq!(background(&app), None);
+
+        // An observation queued by the old runtime arrives late: rejected.
+        assert!(!observe(&mut app, old_observer, Some(3)));
+        assert_eq!(background(&app), None);
+        // The current runtime's observation is applied.
+        assert!(observe(&mut app, new_observer, Some(1)));
+        assert_eq!(background(&app), Some(1));
     }
 
     #[test]

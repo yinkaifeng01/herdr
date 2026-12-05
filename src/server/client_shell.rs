@@ -173,6 +173,7 @@ pub(super) fn snapshot_with_completions(
                 state_labels,
                 tokens,
                 focused,
+                background_tasks: agent.background_tasks,
             }
         })
         .collect();

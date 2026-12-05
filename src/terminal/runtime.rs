@@ -230,6 +230,10 @@ impl TerminalRuntime {
         self.0.apply_host_terminal_appearance(appearance);
     }
 
+    pub fn background_observer(&self) -> u64 {
+        self.0.background_observer()
+    }
+
     pub fn begin_graceful_release(&self, agent: crate::detect::Agent) {
         self.0.begin_graceful_release(agent);
     }

@@ -90,6 +90,7 @@ fn agent(
         state_labels: Vec::new(),
         tokens: Vec::new(),
         focused: false,
+        background_tasks: None,
     }
 }
 

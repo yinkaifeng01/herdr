@@ -91,6 +91,14 @@ pub enum AppEvent {
     },
     /// The current Codex input screen is visible during managed startup.
     CodexPromptObserved { pane_id: PaneId, ready: bool },
+    /// The agent's own chrome reports this many background tasks (shells,
+    /// terminals, sub-agents). Orthogonal to agent state; `None` clears it.
+    BackgroundTasksObserved {
+        pane_id: PaneId,
+        /// Runtime identity of the observer; stale runtimes are rejected.
+        observer: u64,
+        count: Option<u32>,
+    },
     /// Fallback detector state changed in a pane.
     StateChanged {
         pane_id: PaneId,
