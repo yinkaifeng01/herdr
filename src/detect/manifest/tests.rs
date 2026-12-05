@@ -907,3 +907,88 @@ contains = ["active"]
 "#;
     assert!(parse_manifest(manifest).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Bundled Codex manifest: Codex CLI v0.174 draws a full-width `─` border above
+// the composer. It lands at the end of `before_current_prompt_marker`, and the
+// working fallback must still see the live `Working (…)` timer above it.
+// ---------------------------------------------------------------------------
+
+const CODEX_BORDER: &str = "───────────────────────────────────────────────────────────────────────────";
+
+/// Real `--source detection` tail captured from Codex CLI v0.174.0 mid-turn.
+fn codex_v0174_screen(status_block: &str) -> String {
+    format!(
+        "• 我会先读取任务文件，再按其中指定的范围审查代码并核对发现。\n    ▸ 12 tool calls · Ran rg -n 'cfg' tests/live_handoff.rs\n\n{status_block}{CODEX_BORDER}\n› Ask Codex to do anything\n{CODEX_BORDER}\n  GPT-6.2-Sol medium · E:\\git\\herdr-fork-dots · 执行 dots review 任务\n  ← for agents · ? for shortcuts                 ⚠ 6 warnings · f2 to view\n"
+    )
+}
+
+fn bundled_codex_explain(name: &str, screen: &str) -> DetectionExplain {
+    with_manifest_dirs(name, || {
+        let explain = explain(Agent::Codex, screen);
+        assert!(
+            matches!(explain.source, Some(ManifestSource::Bundled)),
+            "expected bundled codex manifest, got {:?}",
+            explain.source
+        );
+        explain
+    })
+}
+
+fn matched_rule_id(explain: &DetectionExplain) -> Option<&str> {
+    explain.matched_rule.as_ref().map(|rule| rule.id.as_str())
+}
+
+#[test]
+fn bundled_codex_v0174_working_timer_above_composer_border_is_working() {
+    let screen = codex_v0174_screen(
+        "Working (50s • esc to interrupt)\n  └ Tip: Use /subagents to navigate between this session’s subagents.\n\n",
+    );
+    let explain = bundled_codex_explain("codex-v0174-working", &screen);
+    assert_eq!(explain.state, AgentState::Working, "{explain:#?}");
+    assert_eq!(matched_rule_id(&explain), Some("screen_working_fallback"));
+
+    // Minutes + seconds timer from the same session.
+    let screen = codex_v0174_screen(
+        "Working (1m 21s • esc to interrupt)\n  └ Tip: Use /subagents to navigate between this session’s subagents.\n\n",
+    );
+    let explain = bundled_codex_explain("codex-v0174-working-minutes", &screen);
+    assert_eq!(explain.state, AgentState::Working, "{explain:#?}");
+}
+
+#[test]
+fn bundled_codex_v0174_layout_without_working_timer_is_idle() {
+    let screen = codex_v0174_screen("• 审查完成，没有发现阻断问题。\n\n");
+    let explain = bundled_codex_explain("codex-v0174-idle", &screen);
+    assert_eq!(explain.state, AgentState::Idle, "{explain:#?}");
+    assert_ne!(matched_rule_id(&explain), Some("screen_working_fallback"));
+}
+
+#[test]
+fn bundled_codex_v0174_finished_turn_separator_is_not_working() {
+    // A stale timer followed by the `─ Worked for …` separator and a reply is a
+    // finished turn; only a line made entirely of `─` may trail the timer.
+    let screen = codex_v0174_screen(
+        "Working (1m 21s • esc to interrupt)\n\n─ Worked for 1m 21s ────────────────────────────────────────────\n\n",
+    );
+    let explain = bundled_codex_explain("codex-v0174-finished", &screen);
+    assert_ne!(explain.state, AgentState::Working, "{explain:#?}");
+
+    let screen = codex_v0174_screen(
+        "Working (1m 21s • esc to interrupt)\n\n• 审查完成。\n\n",
+    );
+    let explain = bundled_codex_explain("codex-v0174-finished-reply", &screen);
+    assert_ne!(explain.state, AgentState::Working, "{explain:#?}");
+}
+
+#[test]
+fn bundled_codex_legacy_layout_without_border_is_still_working() {
+    let screen = "• Explored\n  └ Read manifest.rs\n\n• Working (12s • esc to interrupt)\n\n› Ask Codex to do anything\n\n  gpt-5-codex medium · 80% context left\n";
+    let explain = bundled_codex_explain("codex-legacy-working", screen);
+    assert_eq!(explain.state, AgentState::Working, "{explain:#?}");
+    assert_eq!(matched_rule_id(&explain), Some("screen_working_fallback"));
+
+    let screen = "• Explored\n  └ Read manifest.rs\n\n• Done.\n\n› Ask Codex to do anything\n\n  gpt-5-codex medium · 80% context left\n";
+    let explain = bundled_codex_explain("codex-legacy-idle", screen);
+    assert_eq!(explain.state, AgentState::Idle, "{explain:#?}");
+}
