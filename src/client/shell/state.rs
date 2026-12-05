@@ -1019,8 +1019,12 @@ impl ClientShellState {
             .filter(|split| split.is_finite())
             .map(|split| split.clamp(0.1, 0.9))
             .unwrap_or(0.5);
+        // Don't override config with saved preference if config was explicitly set
+        // Only apply preference if config is still default
         if let Some(sort) = preferences.agent_panel_sort {
-            config.agent_panel_sort = sort;
+            if config.agent_panel_sort == crate::config::AgentPanelSortConfig::Spaces {
+                config.agent_panel_sort = sort;
+            }
         }
         let mut remote_collapsed_groups = HashMap::<ClientEndpointId, HashSet<String>>::new();
         for saved in preferences.remote_collapsed_groups {

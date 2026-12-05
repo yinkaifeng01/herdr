@@ -93,13 +93,14 @@ pub enum ToastClipboardPosition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum AgentPanelSortConfig {
     #[default]
     #[serde(alias = "workspaces")]
     Spaces,
     Priority,
     #[serde(alias = "current_workspace")]
+    #[serde(alias = "current_space")]
     CurrentSpace,
 }
 

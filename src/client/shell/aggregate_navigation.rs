@@ -130,8 +130,26 @@ pub(super) fn aggregate_agent_rows<'a>(
         return rows;
     }
 
+    // For CurrentSpace mode, filter to active endpoint's focused workspace across all endpoints
+    // Compare workspace LABEL not ID, since IDs differ across endpoints
+    let focused_workspace_label: Option<String> = if sort == crate::config::AgentPanelSortConfig::CurrentSpace {
+        active_index
+            .and_then(|index| endpoints[index].snapshot.as_deref())
+            .and_then(|snapshot| {
+                snapshot.focused_workspace_id.as_ref().and_then(|ws_id| {
+                    snapshot.workspaces
+                        .iter()
+                        .find(|ws| &ws.workspace_id == ws_id)
+                        .map(|ws| ws.label.clone())
+                })
+            })
+    } else {
+        None
+    };
+    
     let mut rows = cached_endpoint_snapshots(endpoints)
         .flat_map(|endpoint| {
+            let focused_label = focused_workspace_label.clone();
             super::agent_sidebar::ordered_agent_pane_ids(endpoint.snapshot, sort)
                 .into_iter()
                 .filter_map(move |pane_id| {
@@ -140,6 +158,20 @@ pub(super) fn aggregate_agent_rows<'a>(
                         .agents
                         .iter()
                         .find(|agent| agent.pane_id == pane_id)?;
+                    
+                    // In CurrentSpace mode, only show agents from active endpoint's focused workspace
+                    // Match by workspace LABEL (name) not ID, as IDs differ per endpoint
+                    if let Some(ref target_label) = focused_label {
+                        let agent_ws_label = endpoint.snapshot.workspaces
+                            .iter()
+                            .find(|ws| ws.workspace_id == agent.workspace_id)
+                            .map(|ws| ws.label.as_str());
+                        
+                        if agent_ws_label != Some(target_label.as_str()) {
+                            return None;
+                        }
+                    }
+                    
                     Some(AggregateAgentRow {
                         recency: endpoint
                             .agent_recency

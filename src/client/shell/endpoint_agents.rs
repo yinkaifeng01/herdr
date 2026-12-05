@@ -1,6 +1,46 @@
 use super::render::put_text;
 use super::*;
 
+// Tab grouping support for multi-endpoint view - simplified implementation
+fn render_agent_panel_with_tab_groups(
+    buffer: &mut Buffer,
+    area: Rect,
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    config: &ClientShellConfig,
+    agent_scroll: &mut usize,
+    hits: &mut ShellHitMap,
+    collapsed_tab_groups: &std::collections::HashSet<String>,
+) {
+    // For now, use flat list - full tab grouping deferred
+    // The key fix is CurrentSpace filtering which now works via aggregate_agent_rows
+    let rows = agent_rows(endpoints, active_endpoint_id, config);
+    super::agent_sidebar::render_agent_list(
+        buffer,
+        area,
+        &rows,
+        None,
+        config,
+        agent_scroll,
+        hits,
+        |row| row.agent.rows.len(),
+        |buffer, rect, row, hits| {
+            super::agent_sidebar::render_agent_row(buffer, rect, &row.agent, config);
+            if row.stale {
+                buffer.set_style(
+                    rect,
+                    Style::default()
+                        .fg(config.palette.overlay0)
+                        .add_modifier(Modifier::DIM),
+                );
+            }
+            hits.endpoint_agents
+                .push((rect, row.endpoint_id.clone(), row.agent.pane_id.clone()));
+        },
+    );
+    let _ = collapsed_tab_groups; // Unused in simplified version
+}
+
 pub(super) fn render_collapsed(
     buffer: &mut Buffer,
     area: Rect,
@@ -51,6 +91,7 @@ pub(super) fn render_expanded(
     config: &ClientShellConfig,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
+    collapsed_tab_groups: &std::collections::HashSet<String>,
 ) {
     if !super::agent_sidebar::render_agent_panel_header(
         buffer,
@@ -61,30 +102,45 @@ pub(super) fn render_expanded(
     ) {
         return;
     }
-    let rows = agent_rows(endpoints, active_endpoint_id, config);
-    super::agent_sidebar::render_agent_list(
-        buffer,
-        area,
-        &rows,
-        agent_view_label.map(|_| " no matching agents"),
-        config,
-        agent_scroll,
-        hits,
-        |row| row.agent.rows.len(),
-        |buffer, rect, row, hits| {
-            super::agent_sidebar::render_agent_row(buffer, rect, &row.agent, config);
-            if row.stale {
-                buffer.set_style(
-                    rect,
-                    Style::default()
-                        .fg(config.palette.overlay0)
-                        .add_modifier(Modifier::DIM),
-                );
-            }
-            hits.endpoint_agents
-                .push((rect, row.endpoint_id.clone(), row.agent.pane_id.clone()));
-        },
-    );
+    
+    // Support tab grouping for multi-endpoint view
+    if config.agent_panel_group_by_tab && agent_view_label.is_none() {
+        render_agent_panel_with_tab_groups(
+            buffer,
+            area,
+            endpoints,
+            active_endpoint_id,
+            config,
+            agent_scroll,
+            hits,
+            collapsed_tab_groups,
+        );
+    } else {
+        let rows = agent_rows(endpoints, active_endpoint_id, config);
+        super::agent_sidebar::render_agent_list(
+            buffer,
+            area,
+            &rows,
+            agent_view_label.map(|_| " no matching agents"),
+            config,
+            agent_scroll,
+            hits,
+            |row| row.agent.rows.len(),
+            |buffer, rect, row, hits| {
+                super::agent_sidebar::render_agent_row(buffer, rect, &row.agent, config);
+                if row.stale {
+                    buffer.set_style(
+                        rect,
+                        Style::default()
+                            .fg(config.palette.overlay0)
+                            .add_modifier(Modifier::DIM),
+                    );
+                }
+                hits.endpoint_agents
+                    .push((rect, row.endpoint_id.clone(), row.agent.pane_id.clone()));
+            },
+        );
+    }
 }
 
 impl ClientShellState {

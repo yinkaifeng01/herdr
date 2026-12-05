@@ -74,7 +74,7 @@ impl ClientShellState {
     pub(crate) fn reload_client_config(&mut self) {
         match crate::config::load_live_config() {
             Ok(loaded) => {
-                let agent_panel_sort = self.config.agent_panel_sort;
+                let old_agent_panel_sort = self.config.agent_panel_sort;
                 let diagnostics = self.config.apply_live_config(
                     &loaded.config,
                     &loaded.diagnostics,
@@ -89,8 +89,13 @@ impl ClientShellState {
                 if !self.sidebar_width_manual {
                     self.sidebar_width = self.config.sidebar_width;
                 }
+                // If config value changed from file, reset manual override
                 if self.agent_panel_sort_manual {
-                    self.config.agent_panel_sort = agent_panel_sort;
+                    if self.config.agent_panel_sort != old_agent_panel_sort {
+                        self.agent_panel_sort_manual = false;
+                    } else {
+                        self.config.agent_panel_sort = old_agent_panel_sort;
+                    }
                 }
                 self.set_local_config_diagnostic(self.config.local_config_diagnostic(&diagnostics));
                 if let Some(snapshot) = self.snapshot.as_deref() {
