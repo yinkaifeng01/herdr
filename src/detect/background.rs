@@ -58,6 +58,24 @@ static CODEX_BACKGROUND_TERMINALS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
+/// The complete current running-turn line: optional bullet, a label, then
+/// the live elapsed timer `(…s[ • … to interrupt])` with an optional `· …`
+/// suffix, ending the line (same shape as the built-in working fallback).
+static CODEX_LIVE_TIMER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[•◦][ \t]+)?[^\s›•◦■✗✓─▸][^\r\n]* \((?:[0-9]+[hm] )*[0-9]+s(?: • [^\r\n]+? to interrupt)?\)(?: · [^\r\n]*)?[ \t]*$",
+    )
+    .expect("valid regex")
+});
+
+/// Queue headers Codex renders inside the running-turn block.
+static CODEX_QUEUE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^•[ \t]+(?:Queued\s+follow-up\s+inputs|Messages\s+to\s+be\s+submitted\s+(?:after\s+next\s+tool\s+call|at\s+end\s+of\s+turn))",
+    )
+    .expect("valid regex")
+});
+
 /// Bottom lines considered at all; live chrome always sits at the bottom.
 const TAIL_LINES: usize = 64;
 /// Claude footer below the prompt box is a few lines at most.
@@ -66,8 +84,8 @@ const CLAUDE_MAX_FOOTER_LINES: usize = 4;
 const CLAUDE_MAX_PROMPT_LINES: usize = 24;
 /// The Codex composer is among the last few non-empty lines.
 const CODEX_COMPOSER_SCAN_LINES: usize = 12;
-/// Bottom-pane rows above the composer that may carry the status line.
-const CODEX_STATUS_ROWS_ABOVE: usize = 4;
+/// Bottom-pane rows above the composer (running-turn block included).
+const CODEX_STATUS_ROWS_ABOVE: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tasks {
@@ -198,63 +216,113 @@ fn claude_background_tasks(screen: &str) -> BackgroundObservation {
 fn codex_background_tasks(screen: &str) -> BackgroundObservation {
     let lines = tail_lines(screen);
     let non_empty: Vec<usize> = (0..lines.len()).filter(|&i| !is_blank(lines[i])).collect();
-    // The live composer is the bottom-most `›` line near the bottom.
+    // The live composer starts at the bottom-most column-0 `›` line. Codex
+    // indents every continuation of the input, so typed text can never
+    // produce a column-0 `›` or a column-0 border.
     let Some(composer_pos) = non_empty
         .iter()
         .rev()
         .take(CODEX_COMPOSER_SCAN_LINES)
-        .position(|&i| lines[i].trim_start().starts_with('›'))
+        .position(|&i| lines[i].starts_with('›'))
         .map(|from_bottom| non_empty.len() - 1 - from_bottom)
     else {
         return BackgroundObservation::Hidden;
     };
 
-    // Bottom-pane rows directly above the composer, nearest first. Only the
-    // composer's own top border and known live bottom-pane rows may be
-    // crossed; any other row (a transcript entry, `─ Worked for …`, a second
-    // rule) is the latest turn boundary and ends the scan, so a status line
-    // left in older output is never read as current.
-    let mut tasks = None;
-    for (step, &index) in non_empty[..composer_pos]
-        .iter()
-        .rev()
-        .take(CODEX_STATUS_ROWS_ABOVE + 1)
-        .enumerate()
-    {
-        let line = lines[index];
-        if step == 0 && is_horizontal_rule(line) {
-            continue;
-        }
-        if let Some(found) = codex_status_line(&lines, &non_empty, index) {
-            tasks = Some(found);
-            break;
-        }
-        if !is_codex_live_bottom_pane_row(line) {
-            break;
-        }
-    }
-    // Footer below the composer's bottom border (input lines above it are
-    // user-editable and never scanned).
-    if tasks.is_none() {
-        if let Some(border) = non_empty[composer_pos + 1..]
-            .iter()
-            .position(|&index| is_horizontal_rule(lines[index]))
-        {
-            tasks = non_empty[composer_pos + 1 + border + 1..]
-                .iter()
-                .find_map(|&index| codex_status_line(&lines, &non_empty, index));
-        }
-    }
-    let tasks = tasks.unwrap_or(Tasks::None);
+    let tasks = codex_status_above_composer(&lines, &non_empty, composer_pos)
+        .or_else(|| codex_status_in_footer(&lines, &non_empty, composer_pos))
+        .unwrap_or(Tasks::None);
     BackgroundObservation::Visible(tasks.into_option())
 }
 
-/// Rows Codex renders inside its live bottom pane between a background
-/// status line and the composer: a wrapped `/ps` control, the running-turn
-/// indicator, and queued follow-up messages.
-fn is_codex_live_bottom_pane_row(line: &str) -> bool {
+/// Codex composer borders are full-width rules drawn from column 0.
+fn is_codex_border(line: &str) -> bool {
+    line.starts_with(['─', '━']) && is_horizontal_rule(line)
+}
+
+/// Bottom-pane rows above the composer, nearest first. Crossable: the
+/// composer's own top border, a wrapped `/ps` control directly under its
+/// status line, and the *current* running-turn block, i.e. a line with the
+/// complete live timer shape together with the continuation rows it owns
+/// (indented tips such as `└ Tip: …`, queued `↳` inputs and queue headers).
+/// Continuation rows only count once that timer line is found above them.
+/// Anything else (a reply such as `• Use esc to interrupt …`, a transcript
+/// entry, `─ Worked for …`, `▸ Worked for …`, a second rule) is the latest
+/// turn boundary: the scan stops, so older status lines are never read.
+fn codex_status_above_composer(
+    lines: &[&str],
+    non_empty: &[usize],
+    composer_pos: usize,
+) -> Option<Tasks> {
+    let mut above = non_empty[..composer_pos].iter().rev().copied().peekable();
+    if above
+        .peek()
+        .is_some_and(|&index| is_codex_border(lines[index]))
+    {
+        above.next();
+    }
+    let mut unowned_continuations = false;
+    let mut seen_timer = false;
+    for index in above.take(CODEX_STATUS_ROWS_ABOVE) {
+        let line = lines[index];
+        if let Some(found) = codex_status_line(lines, non_empty, index) {
+            return (!unowned_continuations).then_some(found);
+        }
+        if line.trim_start().starts_with("/ps") {
+            // Only a wrapped control directly under its status line; the
+            // status line itself is checked on the next row.
+            let above_index = non_empty
+                .iter()
+                .rev()
+                .find(|&&candidate| candidate < index)?;
+            return codex_status_line(lines, non_empty, *above_index)
+                .filter(|_| !unowned_continuations);
+        }
+        if seen_timer {
+            // Above the current timer only the status line may follow.
+            return None;
+        }
+        if CODEX_LIVE_TIMER.is_match(line) {
+            seen_timer = true;
+            unowned_continuations = false;
+            continue;
+        }
+        if is_codex_timer_continuation(line) {
+            unowned_continuations = true;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Footer rows below the composer's bottom border. The rows between the
+/// composer start and that border are the editable input and never read.
+fn codex_status_in_footer(
+    lines: &[&str],
+    non_empty: &[usize],
+    composer_pos: usize,
+) -> Option<Tasks> {
+    let border = non_empty[composer_pos + 1..]
+        .iter()
+        .position(|&index| is_codex_border(lines[index]))?;
+    non_empty[composer_pos + 1 + border + 1..]
+        .iter()
+        .find_map(|&index| codex_status_line(lines, non_empty, index))
+}
+
+/// Rows the live running-turn block may own below its timer line, mirroring
+/// Codex's working-status rendering: indented tips/continuations (not a
+/// `─`/`▸` completion marker), queued `↳` inputs and the queue headers.
+fn is_codex_timer_continuation(line: &str) -> bool {
     let trimmed = line.trim_start();
-    trimmed.starts_with("/ps") || trimmed.starts_with('↳') || line.contains("esc to interrupt")
+    if trimmed.starts_with('↳') {
+        return true;
+    }
+    if line.starts_with([' ', '\t']) {
+        return !trimmed.starts_with(['─', '▸', '•', '◦', '■', '✗', '✓', '›']);
+    }
+    CODEX_QUEUE_HEADER.is_match(line)
 }
 
 fn codex_status_line(lines: &[&str], non_empty: &[usize], index: usize) -> Option<Tasks> {
@@ -469,6 +537,67 @@ mod tests {
             "⏵⏵ auto mode on (shift+tab to cycle)",
         );
         assert_eq!(claude(&screen), Visible(None));
+    }
+
+    const CODEX_COMPOSER: &str =
+        "───────\n› Ask Codex to do anything\n───────\n  GPT-6.2-Sol medium · ~/proj\n";
+
+    #[test]
+    fn codex_status_around_live_timer_block_with_tip_counts() {
+        // Status directly above the running timer whose tip continuation sits
+        // between the timer and the composer border.
+        let screen = format!(
+            "  2 background terminals running · /ps to view · /stop to close\n• Working (1m 05s • esc to interrupt)\n  └ Tip: Use /hooks to run commands on lifecycle events\n{CODEX_COMPOSER}"
+        );
+        assert_eq!(codex(&screen), Visible(Some(2)));
+        // Status below the timer block, closest to the composer.
+        let screen = format!(
+            "• Working (5s • esc to interrupt)\n  └ Tip: Use /hooks to run commands\n  2 background terminals running · /ps to view · /stop to close\n{CODEX_COMPOSER}"
+        );
+        assert_eq!(codex(&screen), Visible(Some(2)));
+        // Queue header and queued inputs owned by the timer.
+        let screen = format!(
+            "  1 background terminal running · /ps to view · /stop to close\n◦ Exploring (12s) · 3 files\n• Queued follow-up inputs\n  ↳ also update the docs\n{CODEX_COMPOSER}"
+        );
+        assert_eq!(codex(&screen), Visible(Some(1)));
+    }
+
+    #[test]
+    fn codex_continuation_rows_without_current_timer_stop_the_scan() {
+        // Indented rows not owned by a live timer belong to older output.
+        let screen = format!(
+            "  3 background terminals running · /ps to view · /stop to close\n  └ Tip: Use /hooks to run commands\n{CODEX_COMPOSER}"
+        );
+        assert_eq!(codex(&screen), Visible(None));
+        // A reply that merely mentions the interrupt key is not a live timer.
+        let screen = format!(
+            "  3 background terminals running · /ps to view · /stop to close\n• Use esc to interrupt when appropriate.\n{CODEX_COMPOSER}"
+        );
+        assert_eq!(codex(&screen), Visible(None));
+        // A finished turn's timer marker is a boundary, not a live timer.
+        let screen = format!(
+            "  3 background terminals running · /ps to view · /stop to close\n▸ Worked for 2m 03s\n{CODEX_COMPOSER}"
+        );
+        assert_eq!(codex(&screen), Visible(None));
+        // Only the status line may sit above the current timer.
+        let screen = format!(
+            "  3 background terminals running · /ps to view · /stop to close\n• Ran cargo test\n• Working (5s • esc to interrupt)\n{CODEX_COMPOSER}"
+        );
+        assert_eq!(codex(&screen), Visible(None));
+    }
+
+    #[test]
+    fn codex_editable_input_is_never_read() {
+        // A typed rule inside the input is indented, so it is not the bottom
+        // border; the status-shaped text after it stays unread.
+        let screen = "───────\n› first line\n  ───────\n  2 background terminals running · /ps to view · /stop to close\n───────\n  GPT-6.2-Sol medium\n";
+        assert_eq!(codex(screen), Visible(None));
+        // A typed `›` is indented and cannot move the composer start.
+        let screen = "───────\n› line one\n  3 background terminals running · /ps to view · /stop to close\n  › fake prompt\n───────\n  GPT-6.2-Sol medium\n";
+        assert_eq!(codex(screen), Visible(None));
+        // The genuine footer below the real bottom border is still read.
+        let screen = "───────\n› first line\n  ───────\n───────\n  1 background terminal running · /ps to view · /stop to close\n";
+        assert_eq!(codex(screen), Visible(Some(1)));
     }
 
     #[test]
