@@ -55,6 +55,9 @@ pub(super) fn ordered_agent_pane_ids(
     if sort == crate::config::AgentPanelSortConfig::CurrentSpace {
         if let Some(focused_ws) = snapshot.focused_workspace_id.as_deref() {
             agents.retain(|agent| agent.workspace_id == focused_ws);
+        } else {
+            // No focused workspace, return empty list
+            return Vec::new();
         }
     }
     
