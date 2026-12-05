@@ -19,7 +19,6 @@ pub(super) struct AgentRow {
 
 pub(super) struct TabGroupHeader {
     pub(super) tab_group_key: String,
-    pub(super) machine: Option<String>,
     pub(super) workspace: String,
     pub(super) tab: String,
     pub(super) agent_count: usize,
@@ -459,7 +458,6 @@ pub(super) fn agent_panel_rows(
                 let collapsed = collapsed_tab_groups.contains(&key);
                 rows.push(AgentPanelRow::TabGroupHeader(TabGroupHeader {
                     tab_group_key: key.clone(),
-                    machine: tab_machine.clone(),
                     workspace: tab_workspace.clone(),
                     tab: tab_label.clone(),
                     agent_count: tab_agents.len(),
@@ -473,7 +471,6 @@ pub(super) fn agent_panel_rows(
                 }
             }
             current_tab_key = Some(tab_key.clone());
-            tab_machine = machine.map(String::from);
             tab_workspace = workspace.label.clone();
             tab_label = tab_name.to_string();
             tab_status = agent_data.agent_status;
@@ -489,7 +486,6 @@ pub(super) fn agent_panel_rows(
         let collapsed = collapsed_tab_groups.contains(&key);
         rows.push(AgentPanelRow::TabGroupHeader(TabGroupHeader {
             tab_group_key: key,
-            machine: tab_machine,
             workspace: tab_workspace,
             tab: tab_label,
             agent_count: tab_agents.len(),

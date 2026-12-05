@@ -91,6 +91,12 @@ pub(crate) fn render_tab_bar(
 
     let mut first_visible = None;
     let mut last_visible = None;
+    
+    // Get workspace color if configured
+    let workspace_color = snapshot.focused_workspace_id
+        .as_deref()
+        .and_then(|ws_id| config.workspace_color(None, ws_id));
+    
     for (index, tab) in tabs.iter().enumerate().skip(*tab_scroll) {
         let name = tab_label(tab);
         let desired = desired_widths[index];
@@ -101,9 +107,10 @@ pub(crate) fn render_tab_bar(
         }
         let rect = Rect::new(x, area.y, width, 1);
         let style = if tab.focused {
+            let accent_color = workspace_color.unwrap_or(palette.accent);
             let base = Style::default()
                 .fg(panel_contrast_fg(palette))
-                .bg(palette.accent);
+                .bg(accent_color);
             if tab.custom_label {
                 base.add_modifier(Modifier::BOLD)
             } else {
